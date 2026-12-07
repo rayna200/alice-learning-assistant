@@ -1,0 +1,87 @@
+# 概念地图 v1 — 二次元 AI 学习搭子
+# 10 个节点起步。你直接改这个文件；id 尽量别改，其他都可以改。
+#
+# mastery 掌握度（你手动标）：
+#   0 = 未学
+#   1 = 听过
+#   2 = 能复述
+#   3 = 能解释（12 岁表弟能听懂）
+#   4 = 能应用（在方案里用）
+#   5 = 能教别人 / 迁移
+#
+# material_chunks：材料入库后，BFF 给出候选 chunk，你确认后写回（内容哈希 id，如 m-3f2a-9c21b4d7）；先留空。
+# prerequisites：前置节点的 id。学一个节点前，最好先把前置节点拉到 2 以上。
+
+version: 1
+updated_at: 2026-12-05
+
+nodes:
+  - id: llm-basics
+    title: LLM 基础
+    summary: 模型在做什么：根据上文预测下一个词；token、上下文窗口、温度分别是什么意思。
+    prerequisites: []
+    material_chunks: []
+    mastery: 0
+
+  - id: prompting
+    title: 提示词
+    summary: 怎么把任务说清楚：角色、目标、约束、示例、输出格式。
+    prerequisites: [llm-basics]
+    material_chunks: []
+    mastery: 0
+
+  - id: context-and-rag
+    title: 上下文与 RAG
+    summary: 模型为什么需要外部资料；chunk、embedding、检索、引用分别是什么。
+    prerequisites: [llm-basics, prompting]
+    material_chunks: []
+    mastery: 0
+
+  - id: tool-use
+    title: 工具调用
+    summary: 模型怎么调用函数或 API；参数、返回、出错怎么办。
+    prerequisites: [prompting]
+    material_chunks: []
+    mastery: 0
+
+  - id: agent-loop
+    title: Agent 循环
+    summary: Agent 的基本循环：定目标 → 计划 → 行动 → 看结果 → 修正；和单次问答的区别。
+    prerequisites: [tool-use]
+    material_chunks: []
+    mastery: 0
+
+  - id: memory
+    title: 记忆
+    summary: 短期对话记忆和长期记忆；什么该记、什么该忘。
+    prerequisites: [agent-loop, context-and-rag]
+    material_chunks: []
+    mastery: 0
+
+  - id: planning
+    title: 规划与任务拆解
+    summary: 把大任务拆成小步骤；失败了怎么重试或换路。
+    prerequisites: [agent-loop]
+    material_chunks: []
+    mastery: 0
+
+  - id: multi-agent
+    title: 多 Agent 协作
+    summary: 多个 Agent 怎么分工和交接；什么时候不值得用。
+    prerequisites: [agent-loop, planning]
+    material_chunks: []
+    mastery: 0
+
+  - id: eval-and-guardrails
+    title: 评估与护栏
+    summary: 怎么判断 Agent 好不好：幻觉、越权、成本、延迟；自动打分和护栏。
+    prerequisites: [agent-loop, context-and-rag]
+    material_chunks: []
+    mastery: 0
+
+  - id: solution-design
+    title: 方案与产品选型
+    summary: 什么时候用 prompt、RAG、Agent、多 Agent；成本、延迟、风险怎么取舍；教育场景怎么选。
+    prerequisites: [context-and-rag, tool-use, agent-loop, eval-and-guardrails]
+    material_chunks: []
+    mastery: 0

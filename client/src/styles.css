@@ -1,0 +1,138 @@
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  background: #f5f1ea;
+  color: #2a2520;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+}
+
+body {
+  overflow: hidden;
+}
+
+.stage {
+  position: relative;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 35%, #fffaf3 0%, #f0e9df 55%, #e6ddd1 100%);
+}
+
+.stage canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.brand {
+  position: absolute;
+  top: 26px;
+  left: 30px;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.eyebrow {
+  margin: 0 0 4px;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: #9b8f80;
+}
+
+.brand h1 {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.status {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #8a7d6e;
+}
+
+.controls {
+  position: absolute;
+  left: 50%;
+  bottom: 28px;
+  z-index: 2;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 999px;
+  background: rgba(255, 252, 247, 0.72);
+  border: 1px solid rgba(120, 105, 90, 0.18);
+  box-shadow: 0 10px 30px rgba(80, 60, 40, 0.08);
+  backdrop-filter: blur(10px);
+}
+
+.controls button {
+  border: 1px solid transparent;
+  background: transparent;
+  color: #5c5246;
+  font: inherit;
+  font-size: 12px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.controls button:hover {
+  background: rgba(120, 105, 90, 0.08);
+}
+
+.controls button.active {
+  background: #2a2520;
+  color: #fffaf3;
+}
+
+.controls .mic {
+  margin-left: 4px;
+  background: #d98f6f;
+  color: #fffaf3;
+  border-color: #c57a5a;
+}
+
+.controls .mic:hover {
+  background: #c97f5f;
+}
+
+.mic-note {
+  position: absolute;
+  left: 50%;
+  bottom: 88px;
+  z-index: 2;
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(42, 37, 32, 0.82);
+  color: #fffaf3;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.credit {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 2;
+  font-size: 10px;
+  color: #9b8f80;
+}
