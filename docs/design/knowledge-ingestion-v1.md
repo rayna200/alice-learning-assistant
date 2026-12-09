@@ -1214,6 +1214,7 @@ LEFT JOIN sources src ON src.id = m.source_id;
 - section 向量 v1 用 `mean_child`（child 向量的 L2 归一化均值）；chapter 向量 v1 用 `mean_section`（section 向量的 L2 归一化均值）。v2 可评测 `section_text`/`chapter_text` 单独 embedding。
 - 查询时把 active `embedding_version` 的向量加载到内存缓存（1-2k × 4KB ≈ 4-8MB），摄入/重导入后按 version/material 失效。
 - `index_state` 典型键：`active_embedding_version`、`active_model`、`active_dim`、`active_chunker_version`、`fts_version`、`last_rebuild_at`、`last_ingest_at`。
+- Ollama `keep_alive` 默认 5m；空闲后首查会重新加载（本机 cold load ≈2.9s）。运行时设 `OLLAMA_KEEP_ALIVE=30m`，或应用启动 warmup，避免首问超预算。
 
 **词法**
 
@@ -1601,14 +1602,22 @@ stage: fetch → extract → normalize → structure → chunk → embed → ind
 | `node:sqlite` FTS5 / JSON1 | 内存库验证通过 | OK |
 | 内存 / 磁盘 | 15.7GB / F: 191GB 可用 | OK |
 | winget | v1.30.310 | 可用于安装 Ollama |
-| Ollama binary / service | 未安装；`127.0.0.1:11434` 无服务 | **BLOCKED** |
-| bge-m3 | 无模型 manifest | **BLOCKED** |
-| Embedding env | `.env` 无 `OLLAMA_*` / `EMBEDDING_*` | 需补配置 |
+| Ollama binary / service | 0.40.21 已安装，`127.0.0.1:11434` 运行中 | OK |
+| bge-m3 | `bge-m3:latest`，F16，1.2GB，1024d，8192 ctx | OK |
+| Embedding env | 已补本地 `.env`（`OLLAMA_HOST` / `EMBEDDING_MODEL` / `EMBEDDING_DIM`） | OK |
 | 当前 DB | `data/agent-skeleton.db`；`journal_mode=delete`；无 `schema_version`；`materials=0` | 需备份 + 开 WAL + 迁移；无存量材料 |
 | 分支 | `feat/rag` 落后 `main` 2 个提交 | 入库前先同步 |
+| 设计文档 | 已提交 `0a656c3` | OK |
 | md 依赖 | 无 markdown 库 | 可用内置解析或最小依赖 |
 
-**结论**：第一刀 `md + 真实 BGE-M3` 目前被 Ollama/bge-m3 阻塞；安装 + `ollama pull bge-m3` 后，先验证 `/api/embed` 返回 1024 维并测 p50，再进入入库实现。DB 无存量材料，迁移负担低；分支同步和 DB 备份是入库前置。
+**实测（2026-12-09 21:11，bge-m3:latest）**
+
+- `/api/embed` 可用；中文短 query p50 **87ms**（5 次：81/87/87/90/93），cold load 2.87s。
+- 3 条短文本 batch 227ms；486 字长 chunk 单条 1416ms；4/8 条长 chunk batch ≈965/998ms per chunk。
+- 结论：query embedding 满足 150ms 检索预算；ingest 约 1 chunk/s，1-2k chunk 约 17-35 分钟，必须异步 + 进度。
+- 注意：Ollama 默认 `keep_alive=5m`，空闲后首查会重新加载（本机冷启动 ~2.9s）；运行时设 `OLLAMA_KEEP_ALIVE=30m`，或应用启动时 warmup，避免首问超预算。
+
+**结论**：真实 BGE-M3 已就绪；第一刀可进入实现。剩余前置：DB 备份 + WAL + `schema_version`/迁移，`feat/rag` 合并 main。DB 无存量材料，迁移负担低。
 
 ### 13.2 开放问题（评审时拍板）
 
