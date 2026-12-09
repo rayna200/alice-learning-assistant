@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>爱丽丝 · Agent 调试台</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f5f1ea;
+        --panel: #fffdf9;
+        --ink: #2b2723;
+        --muted: #7a7167;
+        --line: #e4dccf;
+        --accent: #b4765a;
+        --accent-soft: #f1dfd4;
+        --ok: #4f7a57;
+        --err: #a34a3a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: radial-gradient(circle at 30% 10%, #fffaf2 0, var(--bg) 55%);
+        color: var(--ink);
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+      }
+      .app {
+        display: grid;
+        grid-template-columns: minmax(420px, 1fr) 380px;
+        gap: 18px;
+        padding: 18px;
+        max-width: 1280px;
+        margin: 0 auto;
+        min-height: 100vh;
+      }
+      .stage, .side {
+        background: color-mix(in srgb, var(--panel) 92%, transparent);
+        border: 1px solid var(--line);
+        border-radius: 20px;
+        box-shadow: 0 12px 40px rgba(70, 55, 40, .08);
+      }
+      .stage {
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .avatar-wrap {
+        flex: 1;
+        min-height: 300px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background: linear-gradient(180deg, #fffaf2, #f1e7db);
+        position: relative;
+      }
+      .avatar {
+        width: 180px;
+        height: 180px;
+        border-radius: 50%;
+        background: radial-gradient(circle at 40% 35%, #ffe9dd, #d7a88e 60%, #8d5f4a);
+        box-shadow: inset 0 0 30px rgba(255,255,255,.5), 0 20px 50px rgba(120, 80, 60, .2);
+        display: grid;
+        place-items: center;
+        font-size: 42px;
+        color: #fff;
+        letter-spacing: .08em;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: #7a4632;
+        font-size: 13px;
+      }
+      .status-line { color: var(--muted); font-size: 13px; }
+      .transcript {
+        padding: 18px;
+        border-top: 1px solid var(--line);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        max-height: 42vh;
+        overflow: auto;
+      }
+      .bubble {
+        padding: 10px 12px;
+        border-radius: 14px;
+        line-height: 1.55;
+        white-space: pre-wrap;
+        font-size: 14px;
+      }
+      .bubble.user { align-self: flex-end; background: #e9e1d4; max-width: 85%; }
+      .bubble.assistant { align-self: flex-start; background: #fff; border: 1px solid var(--line); max-width: 92%; }
+      .bubble .meta { display: block; margin-bottom: 4px; color: var(--muted); font-size: 11px; }
+      .composer {
+        display: flex;
+        gap: 10px;
+        padding: 14px 18px 18px;
+        border-top: 1px solid var(--line);
+      }
+      .composer input {
+        flex: 1;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 11px 12px;
+        font-size: 14px;
+        background: #fff;
+        color: var(--ink);
+      }
+      .composer button, .quick button {
+        border: 0;
+        border-radius: 12px;
+        background: var(--accent);
+        color: #fff;
+        padding: 11px 14px;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      .composer button:disabled { opacity: .55; cursor: wait; }
+      .quick { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 18px 14px; }
+      .quick button {
+        background: #fff;
+        color: var(--ink);
+        border: 1px solid var(--line);
+        padding: 7px 10px;
+        font-size: 12px;
+      }
+      .side { padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow: auto; }
+      .side h2 { margin: 0 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; letter-spacing: .04em; }
+      .card { border: 1px solid var(--line); border-radius: 14px; padding: 12px; background: #fff; }
+      .card p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--ink); }
+      .card ul { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.55; }
+      .trace-step { border-top: 1px dashed var(--line); padding-top: 8px; margin-top: 8px; font-size: 12px; }
+      .trace-step:first-of-type { border-top: 0; margin-top: 0; padding-top: 0; }
+      .tag { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: #eef3ea; color: var(--ok); }
+      .tag.error { background: #f7e7e2; color: var(--err); }
+      .muted { color: var(--muted); }
+      @media (max-width: 900px) {
+        .app { grid-template-columns: 1fr; }
+        .side { order: -1; }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="app">
+      <section class="stage">
+        <div class="avatar-wrap">
+          <div class="avatar">爱丽丝</div>
+          <div class="badge" id="phaseBadge">phase: idle</div>
+          <div class="status-line" id="status">等待开始一次学习回合</div>
+        </div>
+        <div class="transcript" id="transcript"></div>
+        <div class="quick">
+          <button data-prompt="什么是 RAG？">什么是 RAG？</button>
+          <button data-prompt="考考我">考考我</button>
+          <button data-prompt="看看今天的计划">今天的计划</button>
+          <button data-prompt="我上次卡在哪？">上次卡点</button>
+        </div>
+        <form class="composer" id="composer">
+          <input id="input" autocomplete="off" placeholder="跟爱丽丝说一句话…" />
+          <button id="send" type="submit">发送</button>
+        </form>
+      </section>
+
+      <aside class="side">
+        <section>
+          <h2>会话</h2>
+          <div class="card"><p id="conversationInfo">正在创建…</p></div>
+        </section>
+        <section>
+          <h2>学习计划</h2>
+          <div class="card"><ul id="planList"><li class="muted">加载中…</li></ul></div>
+        </section>
+        <section>
+          <h2>记忆</h2>
+          <div class="card"><p id="memoryText">加载中…</p></div>
+        </section>
+        <section>
+          <h2>Agent Trace</h2>
+          <div class="card" id="traceList"><p class="muted">还没有回合</p></div>
+        </section>
+        <section>
+          <h2>引用 / 来源</h2>
+          <div class="card"><ul id="citationList"><li class="muted">还没有引用</li></ul></div>
+        </section>
+      </aside>
+    </main>
+
+    <script>
+      const state = { conversationId: null, unitId: null, busy: false };
+
+      const $ = (id) => document.getElementById(id);
+      const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+      }[ch]));
+
+      function addBubble(role, text, meta = '') {
+        const el = document.createElement('div');
+        el.className = `bubble ${role}`;
+        el.innerHTML = `${meta ? `<span class="meta">${escapeHtml(meta)}</span>` : ''}${escapeHtml(text)}`;
+        $('transcript').appendChild(el);
+        $('transcript').scrollTop = $('transcript').scrollHeight;
+      }
+
+      function renderPlan(items) {
+        const list = $('planList');
+        list.innerHTML = '';
+        if (!items?.length) {
+          list.innerHTML = '<li class="muted">今天没有计划</li>';
+          return;
+        }
+        for (const item of items.slice(0, 6)) {
+          const li = document.createElement('li');
+          li.textContent = `${item.date} · ${item.activity}（${item.target_minutes} 分钟，${item.status}）`;
+          list.appendChild(li);
+        }
+      }
+
+      function renderMemory(memory) {
+        const unit = memory?.unit;
+        const profile = memory?.profile;
+        $('memoryText').textContent = unit?.summary || profile?.summary || '还没有记忆';
+      }
+
+      function renderTrace(result) {
+        const box = $('traceList');
+        box.innerHTML = '';
+        const head = document.createElement('p');
+        head.innerHTML = `<strong>${escapeHtml(result.phase)}</strong> · ${escapeHtml(result.affect)} · ${result.budget.elapsed_ms}ms · ${result.budget.steps}/${result.budget.max_steps} 步`;
+        box.appendChild(head);
+        if (!result.trace.steps.length) {
+          const empty = document.createElement('p');
+          empty.className = 'muted';
+          empty.textContent = '快路径：没有调用工具';
+          box.appendChild(empty);
+        }
+        for (const step of result.trace.steps) {
+          const el = document.createElement('div');
+          el.className = 'trace-step';
+          el.innerHTML = `<span class="tag ${step.status === 'ok' ? '' : 'error'}">${escapeHtml(step.tool)}</span>
+            <span class="muted">${step.latency_ms}ms · step ${step.step}</span>
+            <div class="muted">${escapeHtml(JSON.stringify(step.args))}</div>`;
+          box.appendChild(el);
+        }
+      }
+
+      function renderCitations(citations) {
+        const list = $('citationList');
+        list.innerHTML = '';
+        if (!citations?.length) {
+          list.innerHTML = '<li class="muted">还没有引用</li>';
+          return;
+        }
+        for (const c of citations) {
+          const li = document.createElement('li');
+          if (c.kind === 'web') {
+            li.textContent = `联网 · ${c.title} · ${c.url}`;
+          } else {
+            li.textContent = `${c.material_title} · ${c.chapter} · ${c.section}${c.page ? `（p.${c.page}）` : ''}`;
+          }
+          list.appendChild(li);
+        }
+      }
+
+      async function boot() {
+        const convRes = await fetch('/api/conversations', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: 'AI/Agent 学习', topic: 'RAG 与 Agent 循环' }),
+        });
+        const conv = await convRes.json();
+        state.conversationId = conv.id;
+        const unitRes = await fetch(`/api/conversations/${conv.id}/units`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ node_id: 'context-and-rag' }),
+        });
+        const unit = await unitRes.json();
+        state.unitId = unit.id;
+        $('conversationInfo').textContent = `${conv.title} · 当前节点 ${unit.node_id} · 目标 ${unit.target_minutes} 分钟`;
+        renderPlan(unit.plan);
+        $('memoryText').textContent = unit.memory || '还没有记忆';
+        addBubble('assistant', '我在。这是 walking skeleton：回合、工具、trace、记忆、计划是真的；讲解会走 MiMo（或 mock），材料暂时是 fixtures。', '爱丽丝 · idle');
+      }
+
+      async function send(text) {
+        if (state.busy || !text.trim()) return;
+        state.busy = true;
+        $('send').disabled = true;
+        $('input').disabled = true;
+        addBubble('user', text, '你');
+        $('status').textContent = 'agent 正在处理…';
+        try {
+          const res = await fetch(`/api/units/${state.unitId}/turns`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ text }),
+          });
+          const result = await res.json();
+          if (!res.ok) throw new Error(result.message || 'turn failed');
+          addBubble('assistant', `${result.preface}\n\n${result.answer}`, `爱丽丝 · ${result.phase} · ${result.affect}`);
+          $('phaseBadge').textContent = `phase: ${result.phase} · affect: ${result.affect}`;
+          $('status').textContent = `turn ${result.turn_id} · ${result.budget.elapsed_ms}ms`;
+          renderPlan(result.plan);
+          renderMemory(result.memory);
+          renderTrace(result);
+          renderCitations(result.citations);
+        } catch (error) {
+          addBubble('assistant', `出错了：${error.message}`, 'agent · error');
+          $('status').textContent = 'turn failed';
+        } finally {
+          state.busy = false;
+          $('send').disabled = false;
+          $('input').disabled = false;
+          $('input').focus();
+        }
+      }
+
+      $('composer').addEventListener('submit', (event) => {
+        event.preventDefault();
+        const text = $('input').value;
+        $('input').value = '';
+        send(text);
+      });
+      for (const button of document.querySelectorAll('[data-prompt]')) {
+        button.addEventListener('click', () => send(button.dataset.prompt));
+      }
+
+      boot().catch((error) => {
+        $('conversationInfo').textContent = `启动失败：${error.message}`;
+      });
+    </script>
+  </body>
+</html>
