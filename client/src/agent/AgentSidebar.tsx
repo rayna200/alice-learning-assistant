@@ -82,6 +82,20 @@ const INITIAL_MESSAGE: ChatMessage = {
   meta: '爱丽丝 · idle',
 };
 
+const PHASE_LABELS: Record<string, string> = {
+  explain: '教学/答疑',
+  check: '检查理解',
+  quiz: '测验',
+  review: '复习',
+  plan: '计划',
+  chat: '闲聊',
+  command: '命令',
+};
+
+function phaseLabel(phase: string | undefined) {
+  return phase ? PHASE_LABELS[phase] ?? phase : 'idle';
+}
+
 export default function AgentSidebar() {
   const booted = useRef(false);
   const transcriptRef = useRef<HTMLDivElement>(null);
@@ -197,7 +211,7 @@ export default function AgentSidebar() {
         {
           role: 'assistant',
           text: `${result.preface}\n\n${result.answer}`,
-          meta: `爱丽丝 · ${result.phase} · ${result.affect}`,
+          meta: `爱丽丝 · ${phaseLabel(result.phase)} · ${result.affect}`,
         },
       ]);
       setPlan(result.plan ?? []);
@@ -345,7 +359,7 @@ export default function AgentSidebar() {
         ) : (
           <>
             <p className="agent-trace-head">
-              <strong>{trace.phase}</strong> · {trace.affect} · {trace.budget.elapsed_ms}ms ·{' '}
+              <strong>{phaseLabel(trace.phase)}</strong> · {trace.affect} · {trace.budget.elapsed_ms}ms ·{' '}
               {trace.budget.steps}/{trace.budget.max_steps} 步
             </p>
             <p className="agent-muted">

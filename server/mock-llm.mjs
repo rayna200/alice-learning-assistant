@@ -2,6 +2,7 @@ const PHASES = ['explain', 'check', 'quiz', 'review', 'plan', 'chat'];
 
 export function route(userText) {
   const text = userText.trim();
+  if (/跳过|重复|再说一遍|停止|别说了/.test(text)) return { phase: 'command', reason: 'keyword:command' };
   if (/考考我|测验|出题|做题/.test(text)) return { phase: 'quiz', reason: 'keyword:quiz' };
   if (/计划|今天|本周|安排/.test(text)) return { phase: 'plan', reason: 'keyword:plan' };
   if (/上次|卡住|记得|忘|复习/.test(text)) return { phase: 'review', reason: 'keyword:review' };
@@ -16,6 +17,7 @@ export function preface(phase, userText) {
   if (phase === 'plan') return '我看一下你的学习计划。';
   if (phase === 'quiz') return '好，我们来做个快速检查。';
   if (phase === 'check') return '好，你先说，我来听有没有漏。';
+  if (phase === 'command') return '收到。';
   return '嗯，我想想怎么接你这句话。';
 }
 
@@ -23,10 +25,30 @@ export function affectFor(phase) {
   if (phase === 'quiz' || phase === 'check') return 'curious';
   if (phase === 'review') return 'concerned';
   if (phase === 'chat') return 'happy';
+  if (phase === 'command') return 'neutral';
   return 'thinking';
 }
 
 export function compose({ phase, userText, observations, memory, plan, citations }) {
+  if (phase === 'command') {
+    const action = /停止|别说了/.test(userText)
+      ? 'stop'
+      : /重复|再说一遍/.test(userText)
+        ? 'repeat'
+        : 'skip';
+    return {
+      answer:
+        action === 'stop'
+          ? '好，先停在这里。'
+          : action === 'repeat'
+            ? '好，我再说一遍。'
+            : '好，跳过这一段。',
+      speech: action === 'stop' ? '好，先停在这里。' : '好。',
+      citations: [],
+      command: { action },
+    };
+  }
+
   if (phase === 'plan') {
     const items = observations.plan?.items ?? plan ?? [];
     return {

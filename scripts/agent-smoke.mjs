@@ -23,6 +23,7 @@ const prompts = [
   '看看今天的计划',
   '我上次卡在哪？',
   '考考我',
+  '跳过这一段',
 ];
 
 for (const prompt of prompts) {
@@ -44,7 +45,7 @@ console.log('plan rows:', state.plan.length);
 const checks = [
   ['conversation created', Boolean(conversationId)],
   ['unit created', Boolean(unitId)],
-  ['4 turns persisted', state.turns.length === 4],
+  ['5 turns persisted', state.turns.length === 5],
   ['memory written', state.memory.length > 0],
   ['plan present', state.plan.length > 0],
 ];
