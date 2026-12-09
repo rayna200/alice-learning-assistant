@@ -18,6 +18,12 @@ type Material = {
   text_chars?: number | null;
   created_at?: string;
   duplicate?: boolean;
+  ingest_run_id?: string | null;
+  ingest_status?: string | null;
+  ingest_stage?: string | null;
+  ingest_progress?: { stage?: string; processed?: number; total?: number } | null;
+  error_code?: string | null;
+  error_message?: string | null;
 };
 
 function formatSize(bytes: number) {
@@ -78,7 +84,7 @@ type ChatMessage = {
 
 const INITIAL_MESSAGE: ChatMessage = {
   role: 'assistant',
-  text: '我在。这是 walking skeleton：回合、工具、trace、记忆、计划是真的；讲解会走 MiMo（或 mock），材料暂时是 fixtures。',
+  text: '我在。这是 walking skeleton：回合、工具、trace、记忆、计划是真的；md 材料现在会走真实 BGE-M3 入库，检索仍暂时走 fixtures。',
   meta: '爱丽丝 · idle',
 };
 
@@ -94,6 +100,33 @@ const PHASE_LABELS: Record<string, string> = {
 
 function phaseLabel(phase: string | undefined) {
   return phase ? PHASE_LABELS[phase] ?? phase : 'idle';
+}
+
+const INGEST_STAGE_LABELS: Record<string, string> = {
+  queued: '排队',
+  extract: '解析中',
+  structure: '结构识别',
+  chunk: '切分中',
+  embed: '向量化',
+  index: '入库中',
+  done: '完成',
+  failed: '失败',
+};
+
+function materialStatusLabel(material: Material) {
+  if (material.duplicate) return '已存在';
+  if (material.status === 'ready') return '已入库';
+  if (material.status === 'failed') return '失败';
+  const stage = material.ingest_stage ?? material.ingest_progress?.stage;
+  if (material.ingest_status === 'running' || material.ingest_status === 'queued') {
+    const progress = material.ingest_progress;
+    if (stage === 'embed' && progress?.total) {
+      return `向量化 ${progress.processed ?? 0}/${progress.total}`;
+    }
+    return INGEST_STAGE_LABELS[stage ?? 'queued'] ?? '处理中';
+  }
+  if (material.status === 'pending') return '待解析';
+  return material.status;
 }
 
 export default function AgentSidebar() {
@@ -149,14 +182,32 @@ export default function AgentSidebar() {
     if (node) node.scrollTop = node.scrollHeight;
   }, [messages]);
 
+  async function loadMaterials() {
+    try {
+      const res = await fetch('/api/materials');
+      if (!res.ok) throw new Error(`materials ${res.status}`);
+      const data = (await res.json()) as { materials?: Material[] };
+      setMaterials(data.materials ?? []);
+    } catch {
+      setUploadError('知识库列表加载失败');
+    }
+  }
+
   useEffect(() => {
-    fetch('/api/materials')
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`materials ${res.status}`))))
-      .then((data: { materials?: Material[] }) => setMaterials(data.materials ?? []))
-      .catch(() => {
-        setUploadError('知识库列表加载失败');
-      });
+    void loadMaterials();
   }, []);
+
+  useEffect(() => {
+    const active = materials.some(
+      (material) =>
+        material.ingest_status === 'running' ||
+        material.ingest_status === 'queued' ||
+        (material.status === 'pending' && Boolean(material.ingest_run_id)),
+    );
+    if (!active) return;
+    const timer = setInterval(() => void loadMaterials(), 1000);
+    return () => clearInterval(timer);
+  }, [materials]);
 
   async function uploadFiles(files: File[]) {
     if (files.length === 0 || uploading) return;
@@ -270,7 +321,7 @@ export default function AgentSidebar() {
           }}
         >
           <strong>{uploading ? '上传中…' : '把材料拖到这里'}</strong>
-          <span>PDF / md / txt / HTML · 支持多选</span>
+          <span>md 已接 BGE-M3 入库 · PDF / txt / HTML 待接</span>
           <input
             ref={fileInputRef}
             type="file"
@@ -292,8 +343,11 @@ export default function AgentSidebar() {
                 <span className="agent-material-name" title={material.filename}>
                   {material.filename}
                 </span>
-                <span className={`agent-status ${material.status}`}>
-                  {material.status === 'ready' ? '已接收' : material.status === 'pending' ? '待解析' : '失败'}
+                <span
+                  className={`agent-status ${material.status}`}
+                  title={material.error_message ?? undefined}
+                >
+                  {materialStatusLabel(material)}
                 </span>
                 <span className="agent-muted">{formatSize(material.size_bytes)}</span>
               </li>

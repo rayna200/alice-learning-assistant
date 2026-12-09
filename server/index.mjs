@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import multipart from '@fastify/multipart';
 import { readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { basename, extname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   openDb,
@@ -12,27 +12,67 @@ import {
   getState,
   getPlanItems,
   getMemory,
-  findMaterialByHash,
-  insertMaterial,
-  listMaterials,
 } from './db.mjs';
+import {
+  createUploadedMaterial,
+  getIngestRun,
+  getMaterialByHash,
+  getMaterialTree,
+  listMaterials,
+} from './kb/store.mjs';
+import { createOllamaEmbeddingProvider, loadEmbeddingConfig } from './kb/embed.mjs';
+import { startIngestWorker } from './kb/ingest.mjs';
 import { runTurn } from './agent.mjs';
 
 const PORT = Number(process.env.AGENT_PORT ?? 8787);
 const HOST = '127.0.0.1';
-const MATERIAL_DIR = resolve('data/materials');
-await mkdir(MATERIAL_DIR, { recursive: true });
+const ARTIFACT_DIR = resolve('data/artifacts');
+await mkdir(ARTIFACT_DIR, { recursive: true });
 
 const db = openDb();
+const embeddingConfig = loadEmbeddingConfig(process.env);
+const embeddingProvider = createOllamaEmbeddingProvider(embeddingConfig);
+const ingestWorker = startIngestWorker(db, { provider: embeddingProvider });
 const consoleHtml = readFileSync(new URL('./console.html', import.meta.url), 'utf8');
 const app = Fastify({ logger: false });
 await app.register(multipart, { limits: { fileSize: 30 * 1024 * 1024, files: 40 } });
+app.addHook('onClose', async () => {
+  ingestWorker.stop();
+});
 
 app.get('/', async (_req, reply) => reply.redirect('/agent'));
 app.get('/agent', async (_req, reply) => reply.type('text/html; charset=utf-8').send(consoleHtml));
-app.get('/api/health', async () => ({ ok: true, db: 'agent-skeleton', at: new Date().toISOString() }));
+app.get('/api/health', async () => ({
+  ok: true,
+  db: 'agent-skeleton',
+  kb: 'v1',
+  embedding: {
+    provider: embeddingProvider.kind,
+    model: embeddingProvider.model,
+    dim: embeddingProvider.dim,
+  },
+  at: new Date().toISOString(),
+}));
 
 app.get('/api/materials', async () => ({ materials: listMaterials(db) }));
+
+app.get('/api/materials/:id/tree', async (req, reply) => {
+  const tree = getMaterialTree(db, req.params.id);
+  if (!tree) return reply.code(404).send({ code: 'MATERIAL_NOT_FOUND', message: 'material not found' });
+  return tree;
+});
+
+app.get('/api/ingest-runs/:id', async (req, reply) => {
+  const run = getIngestRun(db, req.params.id);
+  if (!run) return reply.code(404).send({ code: 'INGEST_RUN_NOT_FOUND', message: 'run not found' });
+  const events = db
+    .prepare(
+      `SELECT id, stage, event, payload_json, created_at
+       FROM ingest_events WHERE run_id = ? ORDER BY id ASC`,
+    )
+    .all(req.params.id);
+  return { ...run, events };
+});
 
 app.post('/api/materials', async (req, reply) => {
   const saved = [];
@@ -63,51 +103,42 @@ app.post('/api/materials', async (req, reply) => {
       }
 
       const hash = createHash('sha256').update(buffer).digest('hex');
-      const existing = findMaterialByHash(db, hash);
+      const existing = getMaterialByHash(db, hash);
       if (existing) {
-        saved.push({
-          id: existing.id,
-          title: existing.title,
-          filename: existing.filename,
-          format: existing.format,
-          size_bytes: existing.size_bytes,
-          status: existing.status,
-          text_chars: existing.text_chars,
-          created_at: existing.created_at,
-          duplicate: true,
-        });
+        saved.push({ ...existing, duplicate: true, ingest_run_id: null });
         continue;
       }
 
-      const id = `mat_${randomUUID()}`;
-      const safeName = original.replace(/[^\p{L}\p{N}._ -]+/gu, '_');
-      const storedPath = join(MATERIAL_DIR, `${id}-${safeName}`);
+      const format = ext === '.htm' ? 'html' : ext.slice(1);
+      const isText = ['md', 'txt', 'html'].includes(format);
+      const text = isText ? buffer.toString('utf8') : null;
+      const storedExt = format === 'pdf' ? '.pdf' : format === 'html' ? '.html' : `.${format}`;
+      const storedPath = join(ARTIFACT_DIR, hash.slice(0, 2), `${hash}${storedExt}`);
+      await mkdir(dirname(storedPath), { recursive: true });
       await writeFile(storedPath, buffer);
 
-      const isText = ['.md', '.txt', '.html', '.htm'].includes(ext);
-      const text = isText ? buffer.toString('utf8') : null;
-      const material = {
+      const id = `mat_${randomUUID()}`;
+      const title = original.slice(0, original.length - ext.length);
+      const created = createUploadedMaterial(db, {
         id,
-        title: original.slice(0, original.length - ext.length),
+        title,
         filename: original,
-        format: ext.slice(1),
+        format,
         sizeBytes: buffer.length,
-        status: isText ? 'ready' : 'pending',
         textChars: text ? text.length : null,
         contentHash: hash,
         storedPath,
-      };
-      insertMaterial(db, material);
+      });
+      if (created.duplicate) {
+        saved.push({ ...created.material, duplicate: true, ingest_run_id: null });
+        continue;
+      }
       saved.push({
-        id,
-        title: material.title,
-        filename: original,
-        format: material.format,
-        size_bytes: material.sizeBytes,
-        status: material.status,
-        text_chars: material.textChars,
-        created_at: new Date().toISOString(),
+        ...created.material,
         duplicate: false,
+        ingest_run_id: created.run?.id ?? null,
+        ingest_status: created.run?.status ?? null,
+        ingest_stage: created.run?.stage ?? null,
       });
     }
   } catch (error) {
@@ -117,7 +148,7 @@ app.post('/api/materials', async (req, reply) => {
     });
   }
 
-  const code = saved.length > 0 ? 201 : 400;
+  const code = saved.length > 0 ? 202 : 400;
   return reply.code(code).send({ materials: saved, errors });
 });
 
@@ -172,6 +203,7 @@ app.setErrorHandler((error, _req, reply) => {
 
 app.listen({ port: PORT, host: HOST }).then(() => {
   console.log(`agent skeleton: http://${HOST}:${PORT}/agent`);
+  console.log(`kb ingest: ${embeddingProvider.kind}/${embeddingProvider.model} (${embeddingProvider.dim}d)`);
   console.log(`db: ${new URL('../data/agent-skeleton.db', import.meta.url).pathname}`);
 }).catch((error) => {
   console.error(error);

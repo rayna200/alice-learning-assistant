@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "agent": "node --env-file-if-exists=.env server/index.mjs",
     "agent:smoke": "node scripts/agent-smoke.mjs",
-    "stack": "node scripts/dev-stack.mjs"
+    "stack": "node scripts/dev-stack.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@fastify/multipart": "^10.1.9",

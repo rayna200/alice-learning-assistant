@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { migrateKb } from './kb/schema.mjs';
 
 const DEFAULT_DB = resolve('data/agent-skeleton.db');
 
@@ -111,19 +112,6 @@ CREATE TABLE IF NOT EXISTS plan_change_requests (
   status TEXT NOT NULL DEFAULT 'pending',
   created_at TEXT NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS materials (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  filename TEXT NOT NULL,
-  format TEXT NOT NULL,
-  size_bytes INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('ready','pending','failed')),
-  text_chars INTEGER,
-  content_hash TEXT NOT NULL UNIQUE,
-  stored_path TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
 `;
 
 function now() {
@@ -153,7 +141,11 @@ export function openDb(path = DEFAULT_DB) {
   mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  migrateKb(db);
   const turnColumns = db.prepare('PRAGMA table_info(turns)').all();
   if (!turnColumns.some((column) => column.name === 'intent')) {
     db.exec('ALTER TABLE turns ADD COLUMN intent TEXT');
@@ -392,35 +384,6 @@ export function addPendingPlanChange(db, { unitId, change }) {
      VALUES (?, ?, ?, 'pending', ?)`,
   ).run(id, unitId, JSON.stringify(change), now());
   return id;
-}
-
-export function findMaterialByHash(db, hash) {
-  return db.prepare('SELECT * FROM materials WHERE content_hash = ?').get(hash);
-}
-
-export function insertMaterial(db, {
-  id,
-  title,
-  filename,
-  format,
-  sizeBytes,
-  status,
-  textChars,
-  contentHash,
-  storedPath,
-}) {
-  db.prepare(
-    `INSERT INTO materials
-     (id, title, filename, format, size_bytes, status, text_chars, content_hash, stored_path, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, title, filename, format, sizeBytes, status, textChars, contentHash, storedPath, now());
-}
-
-export function listMaterials(db) {
-  return db.prepare(
-    `SELECT id, title, filename, format, size_bytes, status, text_chars, created_at
-     FROM materials ORDER BY created_at DESC`,
-  ).all();
 }
 
 export function getState(db, conversationId) {
