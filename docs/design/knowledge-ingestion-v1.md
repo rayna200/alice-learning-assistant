@@ -11,6 +11,17 @@ Related: `docs/design/current-v3.md`（LOCKED）、`docs/design/agent-infrastruc
 
 ## 0. 先看这页
 
+### 0.0 实现状态（2026-12-09）
+
+| 能力 | 状态 |
+|---|---|
+| md 上传 → L0-L5 → bge-m3 → ready | **已实现**（`9f8c93d`） |
+| md 结构/切块/span/chunk ID | 已实现 |
+| 真实 BGE-M3（Ollama 0.40.21） | 已实现；1024d，短 query p50 87ms |
+| PDF / txt / HTML 解析入库 | 未接；上传会接收，状态 pending |
+| 热点采集/外部信息 | 未接；表结构预留 |
+| 检索（`search_materials`） | 仍查 fixtures；设计见 `knowledge-retrieval-v1.md` |
+
 ### 0.1 知识库有两条摄入线
 
 | 维度 | 基础学习材料 | 实时知识热点 |
@@ -101,6 +112,7 @@ flowchart TD
 ### 2.1 基础学习材料（用户上传）
 
 - 格式：PDF / md / txt / HTML。
+- v1 实现：**md**；PDF/txt/HTML 仍接收，但 ingest 待接。
 - 大小：PDF ≤30MB；md/txt/html ≤5MB；≤40 文件/批；≤300MB/批；单文件流式落盘，不在内存聚合。
 - 规模：约 40 章，分次、批量导入。
 - 前提：文本型 PDF；扫描件拒绝（`UNSUPPORTED_SCANNED_PDF`）。
@@ -112,6 +124,8 @@ flowchart TD
 ### 2.2 实时知识热点（外部注入）
 
 **定义**：与 `concept-map.yaml` 的 10 个概念节点相关、最近发布或更新的外部内容；每条必须有 URL、发布时间、抓取时间、来源层级。
+
+**v1 状态**：不实现热点采集；`sources`、TTL、信任字段已在 schema 预留，后续单独接。
 
 **它不是什么**：
 
@@ -634,11 +648,10 @@ status, trust_tier, published_at, fetched_at, expires_at
 
 #### 8.3.7 检索怎么用（细节见检索文档）
 
-- **child-first（默认）**：检索 child → 按 section 聚合 → 展开 section/chapter；
-- **section-first（按意图）**：先检索 section（"这一节讲什么"）→ 在该 section 内检索 child；
-- **chapter-first（按意图）**：先检索 chapter（"这一章/主题概览"）→ 在该 chapter 内检索 section/child；
-- **引用**：quote 来自 child；引用定位到 section（+ chapter/页码）；
-- **覆盖率**：以 child 分数为主；section/chapter 分数用于选择范围/上下文，不替代引用校验。
+- **v1 只实现 child-first**：检索 child → 按 section 聚合 → 展开 section；chapter 只作为引用/展示元数据。
+- **section-first / chapter-first**：三级向量已存，但不在 v1 检索路径；后续按评测结果再加。
+- **引用**：quote 来自 child；引用定位到 section（+ chapter/页码）。
+- **覆盖率**：以 child 分数为主；section 分数用于选择上下文，不替代引用校验。
 
 ### 8.4 双索引
 
@@ -671,7 +684,7 @@ status, trust_tier, published_at, fetched_at, expires_at
 
 | 关注点 | 选择 | 理由 |
 |---|---|---|
-| 主库 | SQLite 单文件 `data/app.db` | 单用户、本地、事务、零运维；1-2k chunk 足够 |
+| 主库 | SQLite 单文件 `data/agent-skeleton.db`（当前） | 单用户、本地、事务、零运维；1-2k chunk 足够 |
 | 并发 | WAL；单写多读 | 摄入串行写、检索只读；embedding 不占写事务 |
 | 向量 | BLOB Float32 LE，L2 归一化 | 精确 cosine；v1 不上 ANN |
 | 词法 | FTS5 + 预切中文 bigram | 补术语/错误码/专有名词召回 |
@@ -686,7 +699,7 @@ PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 ```
 
-- 默认 DB：`data/app.db`；`AGENT_DB` 可覆盖；当前 `data/agent-skeleton.db` 迁移后使用新库。
+- 默认 DB：`data/agent-skeleton.db`（当前实现）；后续可迁移到 `data/app.db`，用 `AGENT_DB` 覆盖（待实现）。
 - 单写者：ingest 队列串行写；检索用只读连接；WAL 允许读写并行。
 - 不在日志里写材料正文；备份时先 `wal_checkpoint(TRUNCATE)`。
 
@@ -1605,10 +1618,10 @@ stage: fetch → extract → normalize → structure → chunk → embed → ind
 | Ollama binary / service | 0.40.21 已安装，`127.0.0.1:11434` 运行中 | OK |
 | bge-m3 | `bge-m3:latest`，F16，1.2GB，1024d，8192 ctx | OK |
 | Embedding env | 已补本地 `.env`（`OLLAMA_HOST` / `EMBEDDING_MODEL` / `EMBEDDING_DIM`） | OK |
-| 当前 DB | `data/agent-skeleton.db`；`journal_mode=delete`；无 `schema_version`；`materials=0` | 需备份 + 开 WAL + 迁移；无存量材料 |
-| 分支 | `feat/rag` 落后 `main` 2 个提交 | 入库前先同步 |
-| 设计文档 | 已提交 `0a656c3` | OK |
-| md 依赖 | 无 markdown 库 | 可用内置解析或最小依赖 |
+| 当前 DB | `data/agent-skeleton.db`；WAL；`schema_version=1`；本地测试 `materials=1` | OK（本地测试数据可删） |
+| 分支 | `feat/rag` 已合并 `main`（`92b5ce5`） | OK |
+| 设计文档 | 已提交 `0a656c3`；实现 `9f8c93d` | OK |
+| md 依赖 | 无 markdown 库 | 已用内置解析实现 |
 
 **实测（2026-12-09 21:11，bge-m3:latest）**
 
@@ -1617,7 +1630,7 @@ stage: fetch → extract → normalize → structure → chunk → embed → ind
 - 结论：query embedding 满足 150ms 检索预算；ingest 约 1 chunk/s，1-2k chunk 约 17-35 分钟，必须异步 + 进度。
 - 注意：Ollama 默认 `keep_alive=5m`，空闲后首查会重新加载（本机冷启动 ~2.9s）；运行时设 `OLLAMA_KEEP_ALIVE=30m`，或应用启动时 warmup，避免首问超预算。
 
-**结论**：真实 BGE-M3 已就绪；第一刀可进入实现。剩余前置：DB 备份 + WAL + `schema_version`/迁移，`feat/rag` 合并 main。DB 无存量材料，迁移负担低。
+**结论**：真实 BGE-M3 已就绪；md 摄取 → L0-L5 已实现（`9f8c93d`），DB 已迁移到 WAL + `schema_version=1`。剩余工作是检索：把 `search_materials` 从 fixtures 切到 SQLite，设计见 `knowledge-retrieval-v1.md`。
 
 ### 13.2 开放问题（评审时拍板）
 

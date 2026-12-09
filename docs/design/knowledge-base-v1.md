@@ -1,15 +1,26 @@
 # 知识库设计总览（索引）
 
 Date: 2026-12-09
-Status: **DRAFT — for review**
-说明: 知识库设计按「摄入（写路径）」和「检索（读路径）」拆成两份可独立开发、独立测试的文档。本文件只是索引与共享约定，不承载详细设计。
+Status: **DRAFT — v1 已收敛**
+说明: 知识库设计按「摄入（写路径）」和「检索（读路径）」拆成两份文档；本文件只做索引与共享约定。
+
+## 当前状态（2026-12-09）
+
+| 能力 | 状态 |
+|---|---|
+| md 上传 → L0-L5 → 真实 BGE-M3 → ready | 已实现（`9f8c93d`） |
+| md 结构/切块/span/chunk ID/三级视图 | 已实现 |
+| 检索（`search_materials` 切 SQLite） | **设计完成，待实现**；当前仍查 fixtures |
+| PDF / txt / HTML ingest | 上传接收，解析/入库待接 |
+| 热点/外部信息 | 未接；schema 预留 |
+| 5/5/5 检索校准 | 未做；v1 先带 `RETRIEVAL_UNCALIBRATED` |
 
 ## 两份文档
 
 | 文档 | 负责 | 不负责 |
 |---|---|---|
 | [`knowledge-ingestion-v1.md`](./knowledge-ingestion-v1.md) | 基础学习材料、实时知识热点、外部信息 → 解析、结构、切块、embedding、入库、存储 schema、版本/生命周期、节点映射、编排 | 查询、排序、覆盖率、回答 |
-| [`knowledge-retrieval-v1.md`](./knowledge-retrieval-v1.md) | 查询理解、候选生成、稠密+词法融合、重排、覆盖率门、引用选择、上下文组装 | 内容如何解析/切块/入库 |
+| [`knowledge-retrieval-v1.md`](./knowledge-retrieval-v1.md) | 查询理解、候选生成、稠密+词法融合、section 展开、覆盖率门、引用、上下文 | 内容如何解析/切块/入库；rerank/多模式（后续） |
 
 **为什么拆**：摄入是写路径，检索是读路径；两者只共享 `IndexUnit` 契约。这样摄入可以用假 embedding/内存索引测试，检索可以用固定 fixture 测试，后期开发不会互相绑死。
 
@@ -21,7 +32,7 @@ Status: **DRAFT — for review**
 | 热点（hotspot） | 外部定时采集的时效内容；T1-T3 信任；90 天 TTL；引用到 URL + 时间 |
 | section | 引用与上下文的最小结构单元；chunk 的父块 |
 | chunk | 检索的最小文本单元；一节可切多个 |
-| 三级索引 | chapter=章父（概览/召回），section=节父（引用/上下文），chunk=child（稠密/词法检索）；默认 child-first + section/chapter expansion |
+| 三级索引 | chapter=章父（概览/召回），section=节父（引用/上下文），chunk=child（稠密/词法检索）；v1 默认 child-first + section 展开，chapter/section-first 后续 |
 | ChildUnit（IndexUnit） | 检索主索引：chunk 的正文、向量、词法、parent_id、来源、时间、信任、状态 |
 | ParentUnit（section） | 节父索引：整节文本、child_ids、parent_vector、版本 |
 | ChapterUnit | 章父索引：整章文本、section_ids、chapter_vector、版本 |
@@ -52,7 +63,7 @@ Status: **DRAFT — for review**
 | 6 | §9 联网搜索 v3 MUST NOT 调用 | 摄入只做注册表内的后台热点采集，查询时不现搜；回答侧仍不做 web | 遵循 v3；热点与 web search 分开 |
 | 7 | `citations_json` 形状 `{chunk_id,heading,quote}` | 保留三字段，追加 display/来源/时间字段 | 兼容超集 |
 
-**落地方式**：评审通过后新建 `openspec/changes/add-knowledge-base/`（proposal / design / spec delta / tasks），把差异与迁移写成可验收任务；`current-v3.md` 正文不改。
+**落地方式**：md 摄取/存储已以 `9f8c93d` 落地；v3 差异的 addendum/OpenSpec change 待补。检索下一步创建 `openspec/changes/add-knowledge-retrieval/`（proposal / spec / design / tasks），把本文档的 v1 范围写成可验收任务；`current-v3.md` 正文不改。
 
 ## 阅读顺序
 
