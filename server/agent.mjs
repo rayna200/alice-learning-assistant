@@ -14,7 +14,6 @@ import {
   recall,
   remember,
   searchMaterials,
-  searchWeb,
   startQuiz,
   updatePlan,
 } from './tools.mjs';
@@ -46,7 +45,13 @@ async function composeAnswer(args) {
   return result;
 }
 
-export async function runTurn(db, { unitId, userText, mode = 'text' }) {
+export async function runTurn(db, {
+  unitId,
+  userText,
+  mode = 'text',
+  embeddingProvider = null,
+  retrievalConfig = null,
+}) {
   const started = performance.now();
   const ctx = getUnitContext(db, unitId);
   const { unit, conversation } = ctx;
@@ -77,11 +82,11 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
   const observations = {};
   let stepNo = 0;
 
-  function callTool(name, args, fn) {
+  async function callTool(name, args, fn) {
     stepNo += 1;
     const toolStart = performance.now();
     try {
-      const result = fn();
+      const result = await fn();
       const latency = Math.round(performance.now() - toolStart);
       addToolCall(db, {
         turnId,
@@ -117,35 +122,50 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
   }
 
   if (phase === 'plan') {
-    observations.plan = callTool('get_plan', { range: 'today' }, () => getPlan({ db, range: 'today' }));
+    observations.plan = await callTool('get_plan', { range: 'today' }, () => getPlan({ db, range: 'today' }));
     if (observations.plan) observations.plan = { items: observations.plan };
   } else if (phase === 'review') {
-    observations.memory = callTool(
+    observations.memory = await callTool(
       'recall',
       { scope: 'unit' },
       () => recall({ db, unit, conversation, scope: 'unit' }),
     );
   } else if (phase === 'quiz') {
-    observations.quiz = callTool('start_quiz', { node_id: unit.node_id }, () => startQuiz({ nodeId: unit.node_id }));
+    observations.quiz = await callTool(
+      'start_quiz',
+      { node_id: unit.node_id },
+      () => startQuiz({ nodeId: unit.node_id }),
+    );
   } else if (phase === 'explain') {
-    observations.materials = callTool(
+    const retrieval = await callTool(
       'search_materials',
       { query: userText, node_id: unit.node_id, top_k: 6 },
-      () => searchMaterials({ query: userText, nodeId: unit.node_id, topK: 6 }),
+      () => searchMaterials({
+        db,
+        query: userText,
+        nodeId: unit.node_id,
+        topK: 6,
+        provider: embeddingProvider,
+        config: retrievalConfig,
+      }),
     );
-    if (!observations.materials || observations.materials.length === 0) {
-      observations.web = callTool(
-        'search_web',
-        { query: userText, lang: 'zh' },
-        () => searchWeb({ query: userText }),
-      );
-    }
+    observations.retrieval = retrieval;
+    observations.materials = retrieval?.coverage === 'full' ? (retrieval.hits ?? []) : [];
   } else if (phase === 'check') {
-    observations.materials = callTool(
+    const retrieval = await callTool(
       'search_materials',
       { query: userText, node_id: unit.node_id, top_k: 4 },
-      () => searchMaterials({ query: userText, nodeId: unit.node_id, topK: 4 }),
+      () => searchMaterials({
+        db,
+        query: userText,
+        nodeId: unit.node_id,
+        topK: 4,
+        provider: embeddingProvider,
+        config: retrievalConfig,
+      }),
     );
+    observations.retrieval = retrieval;
+    observations.materials = retrieval?.coverage === 'full' ? (retrieval.hits ?? []) : [];
   }
 
   const composed = await composeAnswer({
@@ -156,6 +176,25 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
     plan: ctx.plan,
     citations: [],
   });
+  if (observations.retrieval?.warnings?.length) {
+    composed.warnings = [
+      ...new Set([...(composed.warnings ?? []), ...observations.retrieval.warnings]),
+    ];
+  }
+  if (phase === 'explain' && observations.retrieval) {
+    const coverage = observations.retrieval.coverage;
+    if (coverage === 'partial') {
+      composed.answer = '这份资料只覆盖了一部分。你能把问题缩小到某一节，或者先问其中一个点吗？';
+      composed.speech = '这份资料只覆盖了一部分，你能把问题缩小一点吗？';
+      composed.citations = [];
+    } else if (coverage === 'zero') {
+      composed.answer = '这份资料里没讲这个点，我也不想编。要不要换一个材料或节点，或者让我用通用知识做个简短回答？';
+      composed.speech = '这份资料里没讲，我不想编；要不要换材料或节点？';
+      composed.citations = [];
+    } else {
+      composed.citations = observations.retrieval.citations ?? [];
+    }
+  }
   trace.llm = composed.llm;
   addEvent(db, { turnId, type: 'llm_compose', payload: composed.llm ?? { mode: 'mock' } });
 
@@ -171,7 +210,7 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
   if (phase === 'explain' && observations.materials?.length > 0) {
     const first = observations.materials[0];
     const note = `用户问了「${userText}」；材料命中《${first.material_title}》${first.chapter} · ${first.section}。`;
-    const remembered = callTool(
+    const remembered = await callTool(
       'remember',
       { scope: 'unit', note },
       () => remember({ db, unit, conversation, note, weakPoints: ctx.profile.weak_points }),
@@ -197,6 +236,14 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
     warnings: composed.warnings ?? [],
     llm: composed.llm ?? { mode: 'mock' },
     command: composed.command ?? null,
+    retrieval: observations.retrieval
+      ? {
+          coverage: observations.retrieval.coverage,
+          calibrated: observations.retrieval.calibrated,
+          warnings: observations.retrieval.warnings,
+          meta: observations.retrieval.meta,
+        }
+      : null,
     trace,
     memory: {
       unit: ctx.memory.unit,

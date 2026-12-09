@@ -1,5 +1,6 @@
-import { WEB_RESULTS, QUIZ_FIXTURES, MATERIAL_CHUNKS } from './fixtures.mjs';
+import { WEB_RESULTS, QUIZ_FIXTURES } from './fixtures.mjs';
 import { addPendingPlanChange, getPlanItems, getMemory, upsertMemory } from './db.mjs';
+import { searchKnowledge } from './kb/retrieval.mjs';
 
 function terms(text) {
   const cleaned = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -14,32 +15,15 @@ function terms(text) {
   return [...result];
 }
 
-function scoreChunk(chunk, queryTerms, nodeId) {
-  const text = chunk.text.toLowerCase();
-  let score = 0;
-  for (const term of queryTerms) {
-    if (text.includes(term)) score += term.length >= 4 ? 3 : 1;
-    if (chunk.section.toLowerCase().includes(term)) score += 2;
-    if (chunk.chapter.toLowerCase().includes(term)) score += 1;
-  }
-  if (nodeId && chunk.node_id === nodeId) score += 3;
-  return score;
-}
-
-export function searchMaterials({ query, nodeId = null, topK = 6 }) {
-  const queryTerms = terms(query);
-  const scored = MATERIAL_CHUNKS.map((chunk) => ({
-    ...chunk,
-    score: scoreChunk(chunk, queryTerms, nodeId),
-  }))
-    .filter((chunk) => chunk.score > 0)
-    .sort((a, b) => b.score - a.score || a.material_id.localeCompare(b.material_id))
-    .slice(0, topK);
-
-  if (scored.length === 0 && nodeId) {
-    return MATERIAL_CHUNKS.filter((chunk) => chunk.node_id === nodeId).slice(0, topK);
-  }
-  return scored;
+export async function searchMaterials({
+  db,
+  query,
+  nodeId = null,
+  topK = 6,
+  provider = null,
+  config = null,
+}) {
+  return searchKnowledge(db, { query, nodeId, topK, provider, config });
 }
 
 export function searchWeb({ query }) {

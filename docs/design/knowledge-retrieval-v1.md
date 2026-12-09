@@ -1,7 +1,7 @@
 # 知识检索设计 v1（Knowledge Retrieval v1）
 
 Date: 2026-12-09
-Status: **DRAFT — v1 范围已收敛**（与已实现的 md 入库对齐）
+Status: **v1 已实现（2026-12-09；coverage 待校准）**
 Scope: SQLite 索引 → 回答依据：查询、候选、排序、覆盖率、引用、上下文。
 Not in scope: 内容解析/切块/入库（见 `knowledge-ingestion-v1.md`）；回答生成、TTS、UI。
 Related: `docs/design/current-v3.md`（INV-3/INV-9）、`docs/design/knowledge-ingestion-v1.md`（L0-L5、三级视图）、`server/kb/`（已实现 md 入库）。
@@ -25,7 +25,7 @@ Related: `docs/design/current-v3.md`（INV-3/INV-9）、`docs/design/knowledge-i
 | 节点映射生成/复核 | ❌ 后续 | `node_mappings` 目前为空 |
 | 热点 / PDF / 联网 | ❌ 后续 | 入库侧也尚未接 |
 
-**实现状态（2026-12-09）**：md 摄取 → L0-L5 → bge-m3 已实现；`search_materials` 仍查 `fixtures.mjs`。本文档定义把它切到 SQLite 的 v1。
+**实现状态（2026-12-09）**：`search_materials` 已切到 SQLite；dense + FTS5 + RRF、child-first + section 展开、coverage、引用、node fallback、移除 web 兜底均已实现。`npm test` 12/12；真实 bge-m3 评测见 §13.2。coverage 阈值仍是临时值，未宣称 calibrated。
 
 ## 1. 目标与边界
 
@@ -263,6 +263,12 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 | 检索 p50 | ≤150ms |
 | 工具 p95 | ≤500ms |
 
+**v1 实测（2026-12-09，`rag-sample`）**
+
+- `npm run eval:retrieval`：Recall@6 **1.0**；材料外 zero **5/5**；hard negative 不判 full **5/5**；引用准确率 **1.0**；检索 p50 **91ms**。
+- coverage 标签是合成、未校准：`in-3` partial、部分 partial 用例被判 full/zero，已记录为 `coverage_mismatches`，不作为 calibrated 结论。
+- 真实验收仍需 40 章材料 + 5/5/5 标注后重新跑；在此之前保持 `RETRIEVAL_UNCALIBRATED`。
+
 ### 13.3 验收（v1）
 
 | ID | 验收 | 通过标准 |
@@ -276,6 +282,8 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 | RE-AC-7 | 无 web | explain/check 不调用 `search_web` |
 | RE-AC-8 | 性能 | 检索 p50 ≤150ms；工具 p95 ≤500ms |
 | RE-AC-9 | 校准状态 | 未校准明确 warning；不宣称 calibrated |
+
+> 代码与单测已完成；RE-AC-9 的“真实校准”仍是后续任务，v1 只保证 warning 与安全分支。
 
 ## 14. 后续（不在 v1）
 

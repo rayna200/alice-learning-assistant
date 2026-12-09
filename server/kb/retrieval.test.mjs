@@ -1,0 +1,258 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createConversation, createUnit, openDb } from '../db.mjs';
+import { createUploadedMaterial } from './store.mjs';
+import { processNextIngestRun } from './ingest.mjs';
+import { createFakeEmbeddingProvider, vectorToBuffer } from './embed.mjs';
+import {
+  buildCitations,
+  searchKnowledge,
+  validateCitations,
+} from './retrieval.mjs';
+import { searchMaterials } from '../tools.mjs';
+import { runTurn } from '../agent.mjs';
+
+const MD = `# RAG 与知识库
+
+RAG 先从材料里检索相关片段，再把片段放进上下文，让模型基于片段回答，并给出引用。chunk 太大，噪声多、定位差；chunk 太小，上下文不完整。
+
+## 2.1 切块
+
+工程上按文档结构切分，再在节内递归切分。表格和列表作为原子块，不要从中间切开。长节需要 overlap，避免边界处的语义丢失。
+
+## 2.2 检索链路
+
+检索增强生成先从材料里检索相关片段，再把片段放进上下文，让模型基于片段回答。检索质量取决于 chunk 切分和 embedding。
+
+## 2.3 覆盖率
+
+材料内回答必须带引用；材料外必须明确说没讲；部分覆盖要让用户缩小问题。阈值要用标注集校准。
+`;
+
+function fixedProvider(dim = 1024, version = 'fake-1024-v1') {
+  const vector = new Float32Array(dim);
+  vector[0] = 1;
+  return {
+    kind: 'fake',
+    model: 'fake',
+    dim,
+    version,
+    async embed(texts) {
+      return (Array.isArray(texts) ? texts : [texts]).map(() => vector);
+    },
+    async embedOne() {
+      return vector;
+    },
+    async health() {
+      return true;
+    },
+  };
+}
+
+async function seedIngested(db) {
+  const dir = await mkdtemp(join(tmpdir(), 'kb-retrieval-'));
+  const buffer = Buffer.from(MD, 'utf8');
+  const hash = createHash('sha256').update(buffer).digest('hex');
+  const storedPath = join(dir, `${hash}.md`);
+  await writeFile(storedPath, buffer);
+  createUploadedMaterial(db, {
+    id: 'mat_retrieval',
+    title: 'RAG 与知识库',
+    filename: 'rag.md',
+    format: 'md',
+    sizeBytes: buffer.length,
+    textChars: MD.length,
+    contentHash: hash,
+    storedPath,
+  });
+  const result = await processNextIngestRun(db, createFakeEmbeddingProvider({ dim: 1024 }));
+  assert.equal(result.ok, true);
+  const target = db
+    .prepare("SELECT id, section_id FROM chunks WHERE text LIKE '%chunk 太大%' ORDER BY id LIMIT 1")
+    .get();
+  assert.ok(target?.id);
+  const chunks = db.prepare('SELECT id FROM chunks').all();
+  const targetVector = new Float32Array(1024);
+  targetVector[0] = 1;
+  const otherVector = new Float32Array(1024);
+  otherVector[1] = 1;
+  const update = db.prepare('UPDATE chunk_embeddings SET vector = ? WHERE chunk_id = ?');
+  for (const chunk of chunks) {
+    update.run(vectorToBuffer(chunk.id === target.id ? targetVector : otherVector), chunk.id);
+  }
+  return { target, chunks };
+}
+
+test('dense + FTS + RRF returns current-version hits and section context', async () => {
+  const db = openDb(':memory:');
+  const { target } = await seedIngested(db);
+  const result = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    nodeId: 'context-and-rag',
+    provider: fixedProvider(),
+  });
+  assert.equal(result.coverage, 'full');
+  assert.ok(result.warnings.includes('RETRIEVAL_UNCALIBRATED'));
+  assert.ok(result.warnings.includes('MAPPING_ABSENT'));
+  assert.equal(result.calibrated, false);
+  assert.equal(result.hits[0].chunk_id, target.id);
+  assert.ok(result.hits.length >= 2);
+  assert.equal(result.hits[0].section_id, target.section_id);
+  assert.ok(result.sections.some((section) => section.section_id === target.section_id));
+  assert.ok(result.citations.length > 0);
+  for (const citation of result.citations) {
+    assert.ok(result.hits.some((hit) => hit.chunk_id === citation.chunk_id));
+    const hit = result.hits.find((item) => item.chunk_id === citation.chunk_id);
+    assert.ok(hit.text.includes(citation.quote));
+  }
+});
+
+test('coverage handles partial/zero and hides material hits on zero', async () => {
+  const db = openDb(':memory:');
+  await seedIngested(db);
+  const partial = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    provider: fixedProvider(),
+    config: { tFull: 2, tPartial: 0.5 },
+  });
+  assert.equal(partial.coverage, 'partial');
+  assert.ok(partial.hits.length > 0);
+
+  const zero = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    provider: fixedProvider(),
+    config: { tFull: 2, tPartial: 1.5 },
+  });
+  assert.equal(zero.coverage, 'zero');
+  assert.equal(zero.hits.length, 0);
+  assert.equal(zero.citations.length, 0);
+  assert.ok(zero.meta.debug_hits.length > 0);
+});
+
+test('node mapping scopes retrieval and removes MAPPING_ABSENT', async () => {
+  const db = openDb(':memory:');
+  const { target } = await seedIngested(db);
+  db.prepare(
+    `INSERT INTO node_mappings
+     (id, node_id, section_id, material_id, heading_snapshot, score, margin, confidence,
+      source, status, revision, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'confirmed', 1, ?, ?)`,
+  ).run(
+    'map_1',
+    'context-and-rag',
+    target.section_id,
+    'mat_retrieval',
+    'RAG 与知识库 / 2.1 切块',
+    0.9,
+    0.2,
+    0.9,
+    new Date().toISOString(),
+    new Date().toISOString(),
+  );
+  const result = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    nodeId: 'context-and-rag',
+    provider: fixedProvider(),
+  });
+  assert.equal(result.meta.node_scope, 'context-and-rag');
+  assert.ok(!result.warnings.includes('MAPPING_ABSENT'));
+  assert.ok(result.hits.every((hit) => hit.section_id === target.section_id));
+});
+
+test('citations validate and reject fake chunks/quotes', async () => {
+  const db = openDb(':memory:');
+  const { target } = await seedIngested(db);
+  const result = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    provider: fixedProvider(),
+  });
+  const valid = validateCitations(result.citations, result.hits);
+  assert.equal(valid.invalid.length, 0);
+  assert.equal(valid.valid.length, result.citations.length);
+
+  const fake = validateCitations(
+    [{ chunk_id: 'chk_missing', quote: '不存在的引用' }],
+    result.hits,
+  );
+  assert.equal(fake.valid.length, 0);
+  assert.equal(fake.invalid.length, 1);
+  assert.equal(buildCitations([{ ...result.hits[0], text: '' }]).length, 0);
+  assert.ok(result.hits.some((hit) => hit.chunk_id === target.id));
+});
+
+test('searchMaterials wrapper returns the retrieval result object', async () => {
+  const db = openDb(':memory:');
+  await seedIngested(db);
+  const result = await searchMaterials({
+    db,
+    query: '为什么 chunk 太大会有问题？',
+    nodeId: 'context-and-rag',
+    topK: 4,
+    provider: fixedProvider(),
+  });
+  assert.equal(typeof result, 'object');
+  assert.ok(Array.isArray(result.hits));
+  assert.ok(['full', 'partial', 'zero'].includes(result.coverage));
+});
+
+test('agent explain uses SQLite retrieval and never calls search_web', async () => {
+  const db = openDb(':memory:');
+  const { target } = await seedIngested(db);
+  const conversationId = createConversation(db, { title: '检索测试' });
+  const unitId = createUnit(db, { conversationId, nodeId: 'context-and-rag' });
+  const result = await runTurn(db, {
+    unitId,
+    userText: '为什么 chunk 太大会有问题？',
+    embeddingProvider: fixedProvider(),
+    retrievalConfig: { tFull: 0.5, tPartial: 0.2 },
+  });
+  assert.equal(result.phase, 'explain');
+  const tools = result.trace.steps.map((step) => step.tool);
+  assert.ok(tools.includes('search_materials'));
+  assert.ok(!tools.includes('search_web'));
+  assert.equal(result.retrieval.coverage, 'full');
+  assert.ok(result.citations.length > 0);
+  assert.equal(result.citations[0].chunk_id, target.id);
+  assert.ok(result.warnings.includes('RETRIEVAL_UNCALIBRATED'));
+  assert.ok(result.answer.length > 0);
+});
+
+test('agent explain partial asks user to narrow and drops citations', async () => {
+  const db = openDb(':memory:');
+  await seedIngested(db);
+  const conversationId = createConversation(db, { title: 'partial测试' });
+  const unitId = createUnit(db, { conversationId, nodeId: 'context-and-rag' });
+  const result = await runTurn(db, {
+    unitId,
+    userText: '为什么 chunk 太大会有问题？',
+    embeddingProvider: fixedProvider(),
+    retrievalConfig: { tFull: 2, tPartial: 0.5 },
+  });
+  assert.equal(result.phase, 'explain');
+  assert.equal(result.retrieval.coverage, 'partial');
+  assert.equal(result.citations.length, 0);
+  assert.match(result.answer, /缩小/);
+  assert.ok(!result.trace.steps.some((step) => step.tool === 'search_web'));
+});
+
+test('agent explain zero says not covered and drops citations', async () => {
+  const db = openDb(':memory:');
+  await seedIngested(db);
+  const conversationId = createConversation(db, { title: 'zero测试' });
+  const unitId = createUnit(db, { conversationId, nodeId: 'context-and-rag' });
+  const result = await runTurn(db, {
+    unitId,
+    userText: '为什么 chunk 太大会有问题？',
+    embeddingProvider: fixedProvider(),
+    retrievalConfig: { tFull: 2, tPartial: 1.5 },
+  });
+  assert.equal(result.phase, 'explain');
+  assert.equal(result.retrieval.coverage, 'zero');
+  assert.equal(result.citations.length, 0);
+  assert.match(result.answer, /没讲/);
+  assert.ok(!result.trace.steps.some((step) => step.tool === 'search_web'));
+});

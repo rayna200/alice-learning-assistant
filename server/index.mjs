@@ -15,6 +15,7 @@ import {
 } from './db.mjs';
 import {
   createUploadedMaterial,
+  getIndexState,
   getIngestRun,
   getMaterialByHash,
   getMaterialTree,
@@ -22,6 +23,11 @@ import {
 } from './kb/store.mjs';
 import { createOllamaEmbeddingProvider, loadEmbeddingConfig } from './kb/embed.mjs';
 import { startIngestWorker } from './kb/ingest.mjs';
+import {
+  getRetrievalCalibration,
+  getRetrievalConfig,
+  searchKnowledge,
+} from './kb/retrieval.mjs';
 import { runTurn } from './agent.mjs';
 
 const PORT = Number(process.env.AGENT_PORT ?? 8787);
@@ -31,6 +37,7 @@ await mkdir(ARTIFACT_DIR, { recursive: true });
 
 const db = openDb();
 const embeddingConfig = loadEmbeddingConfig(process.env);
+const retrievalConfig = getRetrievalConfig(process.env);
 const embeddingProvider = createOllamaEmbeddingProvider(embeddingConfig);
 const ingestWorker = startIngestWorker(db, { provider: embeddingProvider });
 const consoleHtml = readFileSync(new URL('./console.html', import.meta.url), 'utf8');
@@ -42,17 +49,29 @@ app.addHook('onClose', async () => {
 
 app.get('/', async (_req, reply) => reply.redirect('/agent'));
 app.get('/agent', async (_req, reply) => reply.type('text/html; charset=utf-8').send(consoleHtml));
-app.get('/api/health', async () => ({
-  ok: true,
-  db: 'agent-skeleton',
-  kb: 'v1',
-  embedding: {
-    provider: embeddingProvider.kind,
-    model: embeddingProvider.model,
-    dim: embeddingProvider.dim,
-  },
-  at: new Date().toISOString(),
-}));
+app.get('/api/health', async () => {
+  const activeEmbedding = getIndexState(db, 'active_embedding_version');
+  const calibration = getRetrievalCalibration(db);
+  return {
+    ok: true,
+    db: 'agent-skeleton',
+    kb: 'v1',
+    embedding: {
+      provider: embeddingProvider.kind,
+      model: embeddingProvider.model,
+      dim: embeddingProvider.dim,
+    },
+    retrieval: {
+      embedding_version: activeEmbedding?.version ?? null,
+      calibrated: Boolean(calibration),
+      thresholds: calibration?.thresholds ?? {
+        full: retrievalConfig.tFull,
+        partial: retrievalConfig.tPartial,
+      },
+    },
+    at: new Date().toISOString(),
+  };
+});
 
 app.get('/api/materials', async () => ({ materials: listMaterials(db) }));
 
@@ -72,6 +91,27 @@ app.get('/api/ingest-runs/:id', async (req, reply) => {
     )
     .all(req.params.id);
   return { ...run, events };
+});
+
+app.post('/api/retrieval/preview', async (req, reply) => {
+  const { query, node_id: nodeId = null, top_k: topK = 6 } = req.body ?? {};
+  if (typeof query !== 'string' || query.trim().length === 0) {
+    return reply.code(400).send({ code: 'EMPTY_QUERY', message: 'query is required' });
+  }
+  try {
+    return await searchKnowledge(db, {
+      query: query.trim(),
+      nodeId,
+      topK: Number(topK) || 6,
+      provider: embeddingProvider,
+      config: retrievalConfig,
+    });
+  } catch (error) {
+    return reply.code(500).send({
+      code: 'RETRIEVAL_FAILED',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
 });
 
 app.post('/api/materials', async (req, reply) => {
@@ -180,7 +220,13 @@ app.post('/api/units/:id/turns', async (req, reply) => {
     return reply.code(400).send({ code: 'EMPTY_TEXT', message: 'text is required' });
   }
   try {
-    const result = await runTurn(db, { unitId: req.params.id, userText: text.trim(), mode: 'text' });
+    const result = await runTurn(db, {
+      unitId: req.params.id,
+      userText: text.trim(),
+      mode: 'text',
+      embeddingProvider,
+      retrievalConfig,
+    });
     return result;
   } catch (error) {
     req.log.error(error);

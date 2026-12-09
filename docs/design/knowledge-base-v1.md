@@ -10,7 +10,7 @@ Status: **DRAFT — v1 已收敛**
 |---|---|
 | md 上传 → L0-L5 → 真实 BGE-M3 → ready | 已实现（`9f8c93d`） |
 | md 结构/切块/span/chunk ID/三级视图 | 已实现 |
-| 检索（`search_materials` 切 SQLite） | **设计完成，待实现**；当前仍查 fixtures |
+| 检索（`search_materials` 切 SQLite） | **已实现**：dense+FTS+RRF、child-first + section 展开、coverage、citations；真实 5/5/5 校准待做 |
 | PDF / txt / HTML ingest | 上传接收，解析/入库待接 |
 | 热点/外部信息 | 未接；schema 预留 |
 | 5/5/5 检索校准 | 未做；v1 先带 `RETRIEVAL_UNCALIBRATED` |
@@ -63,7 +63,7 @@ Status: **DRAFT — v1 已收敛**
 | 6 | §9 联网搜索 v3 MUST NOT 调用 | 摄入只做注册表内的后台热点采集，查询时不现搜；回答侧仍不做 web | 遵循 v3；热点与 web search 分开 |
 | 7 | `citations_json` 形状 `{chunk_id,heading,quote}` | 保留三字段，追加 display/来源/时间字段 | 兼容超集 |
 
-**落地方式**：md 摄取/存储已以 `9f8c93d` 落地；v3 差异的 addendum/OpenSpec change 待补。检索下一步创建 `openspec/changes/add-knowledge-retrieval/`（proposal / spec / design / tasks），把本文档的 v1 范围写成可验收任务；`current-v3.md` 正文不改。
+**落地方式**：md 摄取/存储已以 `9f8c93d` 落地；`openspec/changes/add-knowledge-retrieval/` 已 apply，检索切到 SQLite。v3 差异的 addendum/OpenSpec change 仍待补；真实 5/5/5 校准完成后再 archive 检索 change。`current-v3.md` 正文不改。
 
 ## 阅读顺序
 

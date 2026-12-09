@@ -20,7 +20,7 @@ Related: `docs/design/current-v3.md`（LOCKED）、`docs/design/agent-infrastruc
 | 真实 BGE-M3（Ollama 0.40.21） | 已实现；1024d，短 query p50 87ms |
 | PDF / txt / HTML 解析入库 | 未接；上传会接收，状态 pending |
 | 热点采集/外部信息 | 未接；表结构预留 |
-| 检索（`search_materials`） | 仍查 fixtures；设计见 `knowledge-retrieval-v1.md` |
+| 检索（`search_materials`） | 已实现：SQLite + dense/FTS/RRF + section 展开 + coverage + citations；真实 5/5/5 校准待做 |
 
 ### 0.1 知识库有两条摄入线
 
@@ -1630,7 +1630,7 @@ stage: fetch → extract → normalize → structure → chunk → embed → ind
 - 结论：query embedding 满足 150ms 检索预算；ingest 约 1 chunk/s，1-2k chunk 约 17-35 分钟，必须异步 + 进度。
 - 注意：Ollama 默认 `keep_alive=5m`，空闲后首查会重新加载（本机冷启动 ~2.9s）；运行时设 `OLLAMA_KEEP_ALIVE=30m`，或应用启动时 warmup，避免首问超预算。
 
-**结论**：真实 BGE-M3 已就绪；md 摄取 → L0-L5 已实现（`9f8c93d`），DB 已迁移到 WAL + `schema_version=1`。剩余工作是检索：把 `search_materials` 从 fixtures 切到 SQLite，设计见 `knowledge-retrieval-v1.md`。
+**结论**：真实 BGE-M3 已就绪；md 摄取 → L0-L5 已实现（`9f8c93d`），DB 已迁移到 WAL + `schema_version=1`。检索已按 `add-knowledge-retrieval` 切到 SQLite（fixtures 移除）；剩余是真实 40 章材料的 5/5/5 校准、PDF/txt/html 与热点。
 
 ### 13.2 开放问题（评审时拍板）
 
