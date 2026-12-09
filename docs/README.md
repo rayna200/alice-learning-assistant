@@ -4,7 +4,7 @@
 
 ## 一句话规则
 
-只有 **`design/current-v2.6.md`** 是实现依据。其他都是评审、测试或历史。
+只有 **`design/current-v3.md`** 是实现依据。其他都是评审、测试或历史。
 
 ## 文件夹
 
@@ -12,48 +12,58 @@
 docs/
 ├── README.md                         ← 你在这里
 ├── design/
-│   ├── current-v2.6.md               ← 当前设计（实现契约）
+│   ├── current-v3.md                 ← 当前设计（实现契约，v3）
+│   ├── current-v2.6.md               ← 上一版（SUPERSEDED，仅追溯）
 │   └── archive/
 │       └── v1-superseded.md          ← 旧设计（已作废，别照着写）
 ├── review/
+│   ├── 2026-12-08-v3-eng-review.md            ← v3 工程评审（gstack 框架 + 硬件基线）
 │   ├── 2026-12-05-eng-review-v2.5.md          ← 工程评审
 │   ├── 2026-12-05-independent-checklist-v2.md ← 独立复审核对清单
 │   └── 2026-12-05-adversarial-review.md       ← 对抗评审记录（早期设计）
 └── test/
-    └── test-plan-v2.6.md             ← 测试计划
+    └── test-plan-v2.6.md             ← 测试计划（v3 的输入层增量见 OpenSpec change）
 ```
 
 概念地图在项目根目录：`../concept-map.yaml`。
+输入层变更的规划工件在 `../openspec/changes/add-continuous-voice-input/`。
 
 ## 每份文件是什么
 
 | 文件 | 是什么 | 版本 / 状态 |
 |---|---|---|
-| `design/current-v2.6.md` | 当前设计文档，写代码前看这份 | **v2.6，APPROVED — FROZEN** |
+| `design/current-v3.md` | 当前设计文档，写代码前看这份 | **v3，LOCKED — IMPLEMENTATION CONTRACT** |
+| `design/current-v2.6.md` | 上一版设计，仅用于追溯 | v2.6，SUPERSEDED |
 | `design/archive/v1-superseded.md` | 旧设计，只用于追溯 | v1，SUPERSEDED |
-| `review/2026-12-05-eng-review-v2.5.md` | 工程评审：架构、接口、数据、测试、性能 | READY；v2.5 独立验证，v2.6 点击说话已备注 |
+| `review/2026-12-08-v3-eng-review.md` | v3 工程评审：Scope/架构/质量/测试/性能 + 本机硬件基线 | READY WITH PREREQUISITES |
+| `review/2026-12-05-eng-review-v2.5.md` | 工程评审：架构、接口、数据、测试、性能 | READY；针对 v2.5/v2.6 |
 | `review/2026-12-05-independent-checklist-v2.md` | 独立复审核对清单：C1-C2 / H1-H16 / M1-M5 / L1-L3 | 已全部 resolved |
 | `review/2026-12-05-adversarial-review.md` | 早期设计的对抗评审：修了什么、没修什么 | 历史记录 |
-| `test/test-plan-v2.6.md` | 测试计划：输入 → 预期 → 断言，含 fixtures | v2.6 |
+| `test/test-plan-v2.6.md` | 测试计划：输入 → 预期 → 断言，含 fixtures | v2.6；PTT 专属用例在 v3 中退役 |
+| `../openspec/changes/add-continuous-voice-input/` | v3 输入层变更的 proposal / spec / design / tasks | 规划完成，待 apply |
 | `../concept-map.yaml` | 10 节点概念地图，你直接改 | v1 草稿，可编辑 |
 
 ## 建议阅读顺序
 
-1. `design/current-v2.6.md` — 先看「Problem Statement」「What Makes This Cool」「Constraints」「Premises」，再看 §2-§10 的工程契约。
-2. `test/test-plan-v2.6.md` — 看每个交互怎么验收。
-3. `review/2026-12-05-eng-review-v2.5.md` — 想知道「为什么这么定」时看。
-4. `design/archive/v1-superseded.md` — 只在追溯旧决策时看，不要照它写。
+1. `design/current-v3.md` — 先看 §0 Lock record、§2 系统不变量、§4 在线链路、§7 状态机、§14 验收标准。
+2. `openspec/changes/add-continuous-voice-input/` — 输入层的需求、设计与任务。
+3. `review/2026-12-08-v3-eng-review.md` — 想知道为什么这样定、本机能不能跑、还差哪些前置时看。
+4. `test/test-plan-v2.6.md` — 看学习闭环、检索、评分、安全怎么验收；PTT 专属 A1/A2/A6/A13/A14/A16 在 v3 退役。
+5. `review/2026-12-05-eng-review-v2.5.md` — 想知道「为什么这么定」时看。
+6. `design/current-v2.6.md` / `design/archive/v1-superseded.md` — 只在追溯旧决策时看。
 
-## 当前交互（v2.6）
+## 当前交互（v3）
 
 - 角色名：爱丽丝（Alice）。
-- 点击麦克风开始录音，再点一次结束并发送。
-- 最长 60 秒自动结束；少于 300ms 算误触；`Esc` 取消。
-- 她说话时点击麦克风 = 打断。
-- Space 在输入框里只打空格，不再需要按住说话。
+- 点击一次「开始对话」进入连续会话；麦克风保持采集。
+- VAD 自动切分语音段；600ms 静音 + 轻量语义延长判停；讲完一段自动进入下一轮。
+- 最长单段 60 秒；少于 300ms 算误触；不做语音打断、不做 AEC。
+- TTS 播放期间半双工门控，播完自动恢复聆听。
+- 再次点击结束会话；静音 3-5 分钟自动结束。
+- 文本模式作为麦克风/ASR 不可用时的兜底。
 
 ## 以后怎么更新
 
-1. 改设计：新建 `design/v2.7.md`，不要直接改 `current-v2.6.md`。
-2. 评审通过后：把 `current-v2.6.md` 移到 `design/archive/`，把新版本改名为 `design/current-v2.7.md`。
+1. 改设计：新建 OpenSpec change 或 `design/` 下的新 addendum，不要直接改 `current-v3.md`。
+2. 评审通过后：把旧 `current-*.md` 标为 SUPERSEDED，新版本成为实现依据。
 3. 评审记录放 `review/`，测试计划放 `test/`，文件名带日期和版本。

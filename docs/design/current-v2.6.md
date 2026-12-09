@@ -1,7 +1,7 @@
 # Design v2 Addendum — 二次元陪伴型数字人 v1
 
 Date: 2026-12-05
-Status: APPROVED — FROZEN (v2.6, 2026-12-05)
+Status: SUPERSEDED by `docs/design/current-v3.md` (2026-12-08); kept for history only
 Supersedes: `docs/design/archive/v1-superseded.md` (v1, marked SUPERSEDED 2026-12-05). This addendum is the implementation contract.
 Why: an independent cold read found that the frozen v1 cannot express session/turn state, transport, barge-in sequencing, scoring independence, calibration, or a beginner-safe setup path.
 
