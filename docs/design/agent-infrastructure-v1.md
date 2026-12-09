@@ -122,6 +122,7 @@ PDF/md/txt/HTML、约 40 章、分次导入、文本型 PDF；详细设计放 `k
 | D-030 | 大产物存 `data/artifacts/`，DB 只存元数据 | 已定 |
 | D-031 | 保留：对话/单元/回合长期；artifacts 14 天；debug 30 天；音频不落盘 | 已定 |
 | D-032 | 计划：用户直接编辑生效；agent 建议先 pending，确认后才改 | 已定 |
+| D-033 | 内部 mode 保留 explain / check / quiz / review / plan / chat，新增 command；UI 文案映射；语音层单独 | 已定 |
 
 ## 5. 存储模型
 
@@ -151,7 +152,7 @@ memory_summaries                scope: profile / conversation / unit
 | `conversations` | agent | 标题、当前主题、状态、摘要 | 长期，可归档 |
 | `learning_units` | agent | conversation_id、node_id、teaching_mode、target_minutes=20、status、score_summary | 一次单元 |
 | `voice_sessions` | voice | unit_id、started/ended、end_reason | 技术层 |
-| `turns` | agent | unit_id、voice_session_id、mode、status、trace_ref | 一次输入输出 |
+| `turns` | agent | unit_id、voice_session_id、mode、intent、status、trace_ref | 一次输入输出 |
 | `messages` | agent | turn_id、role、text、speech_text、citations_json | 随 turn |
 | `tool_calls` | agent | turn_id、step_no、tool、args、result_ref、status、latency、tokens、cost | 随 turn |
 | `artifacts` | shared | hash、kind、source_url、source_tier、fetched_at、content_path | 内容寻址 + TTL |
@@ -171,38 +172,67 @@ memory_summaries                scope: profile / conversation / unit
 7. **版本**：schema_version、prompt_version、tool_schema_version。
 8. **保留策略**：profile/conversation/unit/turn 长期；artifacts 14 天；debug 30 天；音频不落盘。
 
-## 6. 最简回合管线（Mermaid）
+补充：`turns.intent` 记录本回合路由（含 command）；`learning_units.teaching_mode` 只记录单元的教学模式，`command`/`chat` 不得覆盖它。当前代码把 `phase` 直接写 `teaching_mode`，加 command 前需要改成 `turns.intent`。
+
+## 6. 回合骨架（两张图）
+
+**分层原则**：Agent 服务层不拥有 preface/TTS/affect；它只产出 `TurnResult`。语音层消费 `TurnResult`，后续接。
+
+### 6.1 Agent 回合骨架（实现重点）
 
 ```mermaid
 flowchart TD
-    U["用户说完一句<br/>ASR final / text"] --> C["装载上下文<br/>profile · conversation · unit · plan · 上次卡点"]
-    C --> R{"路由 phase<br/>explain / check / quiz / review / plan / chat"}
-    R -->|"简单讲解 / 闲聊"| M["检索材料<br/>search_materials"]
-    M --> CG{"材料覆盖够吗？"}
-    CG -->|"够"| A["生成回答<br/>引用 + phase/affect"]
-    CG -->|"不够 / 部分"| PF["preface<br/>≤1s 安抚/说明"]
-    R -->|"测验 / 复习 / 计划 / 复杂问题"| PF
-    PF --> P["规划工具<br/>最多 3 步"]
-    P --> T["执行工具<br/>materials / web / plan / quiz / memory"]
-    T --> O{"够回答了吗？"}
-    O -->|"不够且还有预算"| P
-    O -->|"够了"| A
-    A --> S["流式输出 + 逐句 TTS<br/>表情/语气跟随 affect"]
-    S --> MEM["更新记忆/计划<br/>unit summary · weak points · plan status"]
-    MEM --> U
+    U["turn input<br/>session_id + text"] --> L["SessionStore.load<br/>conversation · unit · profile · plan · 上次卡点"]
+    L --> R{"mode route<br/>explain / check / quiz / review / plan / chat / command"}
+    R -->|"explain / check"| T1["teach skill<br/>search_materials"]
+    T1 --> CG{"材料覆盖够吗？"}
+    CG -->|"够"| A["compose answer<br/>citations + phase/affect"]
+    CG -->|"不够 / 部分"| TL["bounded tools<br/>search_web / fetch_url<br/>≤3 步 / 5s"]
+    TL --> A
+    R -->|"quiz"| T2["quiz skill<br/>start_quiz → score_answer → feedback"]
+    T2 --> A
+    R -->|"review"| T3["review skill<br/>recall → 复习建议"]
+    T3 --> A
+    R -->|"plan"| T4["plan skill<br/>get_plan / update_plan(pending)"]
+    T4 --> A
+    R -->|"chat"| T5["chat skill<br/>直接回答；材料问题走 explain"]
+    T5 --> A
+    R -->|"command"| T6["command handler<br/>skip / repeat / stop"]
+    T6 --> A
+    A --> TR["assemble TurnResult<br/>display_text · speech · citations · affect · trace"]
+    TR --> C["SessionStore.commit<br/>message + trace + memory/plan"]
+    C --> O["return TurnResult"]
 ```
 
-三个关键点：
+规则：
 
-1. **快路径**：材料够 → 直接回答，不走工具循环。
-2. **Agent 路径**：需要联网/计划/测验/复杂推理 → 先说 preface（≤1s），再最多 3 步工具，5s 预算。
-3. **记忆/计划是工具**：`recall` / `get_plan` / `update_plan` / `remember`，不是硬编码进循环。
+1. `command` 是控制分支，不是学习阶段；由规则/关键词处理，不交给 LLM 决策。
+2. `quiz` 只产出 score/feedback + **掌握度建议**；mastery 仍由用户确认，不自动写。
+3. `teach` 包含 `check`（检查理解）；`check` 用材料检索，但不替用户作答。
+4. `chat` 不检索；知识问题应路由到 `explain`。
+5. `teach` 的快路径：材料够 → 直接 compose，不走工具循环；不够/部分 → 最多 3 步 web/fetch，5s 预算。
+6. `SessionStore.commit` 统一写 message + trace + memory/plan；不再单独"更新记忆"。
+7. `compose answer`（LLM 生成）和 `assemble TurnResult`（组装返回）是两步，不合并。
+
+### 6.2 语音表现层（保留，后续接）
+
+```mermaid
+flowchart LR
+    TR["TurnResult"] --> P["preface ≤1s<br/>安抚/说明"]
+    P --> S["stream display_text"]
+    S --> T["sentence splitter → TTS"]
+    T --> V["avatar affect / lip sync"]
+```
+
+语音层不是 agent 骨架的一部分；它读取 `TurnResult` 的 `phase/affect`、`display_text`、`speech`，负责 preface、流式、TTS、口型。这样才能保证 agent 骨架在纯文本模式也能跑。
 
 ## 7. 运行时细节
 
-### 7.1 相位
+### 7.1 阶段
 
-`intake`（装载上下文）→ `route`（意图/阶段）→ `plan`（是否需要工具、最多 3 步）→ `act`（执行工具）→ `observe`（验证结果/覆盖）→ `compose`（生成回答）→ `speak`（preface + 流式 + TTS）→ `remember`（更新记忆/计划）→ 回到 listening。
+**Agent 服务层**：`intake`（SessionStore.load）→ `route`（mode route）→ `skill`（teach / quiz / review / plan / chat / command）→ `tool loop`（仅 teach 的复杂路径，≤3 步）→ `compose`（生成回答）→ `assemble TurnResult` → `commit`（message + trace + memory/plan）→ return。
+
+**语音表现层**（后续）：`preface` → `stream display_text` → `TTS` → `affect / lip sync`。`speak` 不再属于 agent 核心。
 
 ### 7.2 决策分配
 
@@ -213,6 +243,8 @@ flowchart TD
 | 是否澄清 | LLM + 阈值 | 只允许问一个澄清问题，避免盘问 |
 | 工具选择 | LLM 提案 + 运行时校验 | 工具必须在注册表内，参数 schema 校验 |
 | 停止条件 | 规则 | 步数/时间/覆盖率为硬约束 |
+| 命令识别 | 规则/关键词 | skip / repeat / stop 不应交给 LLM |
+| 掌握度更新 | 用户确认 | quiz 只给建议，不自动写 mastery |
 | 计划修改 | 用户确认 | 不静默改计划 |
 
 ### 7.3 工具契约
@@ -227,6 +259,7 @@ flowchart TD
 | `recall` | scope、query | 摘要/弱点/上次卡点 | 200ms | 只读 |
 | `remember` | note、scope | memory item | 100ms | 写入 |
 | `start_quiz` | node_id | quiz 状态 | 100ms | 写入；独立 UI |
+| `score_answer` | quiz_session_id、answer | score / feedback / missing_points | 8s | 写入；DeepSeek 独立评分 |
 
 ### 7.4 预算与 trace
 
@@ -241,6 +274,8 @@ flowchart TD
 - **不显示**：原始工具调用、思维链；用户看到的是"她在查/她在想"和来源/记录。
 - **计划**：用户直接编辑；agent 建议先 pending，确认后才改；agent 可标记完成。
 - **对话**：主题线程可切换；同一时间只有一个活跃对话；播报/记忆/计划跟随当前对话。
+- **Phase 文案映射**（内部枚举不变）：`explain` → 教学/答疑，`check` → 检查理解，`quiz` → 测验，`review` → 复习，`plan` → 计划，`chat` → 闲聊，`command` → 命令。
+- **语音层**：agent 只产出 `TurnResult`；preface / TTS / affect 由后续语音层消费，不在 agent 骨架内。
 
 ## 9. 评测与验收
 
@@ -260,7 +295,8 @@ flowchart TD
 ## 11. 开放问题
 
 1. 搜索 provider：博查 / Tavily / Serper / 智谱 / 暂无？先用 mock + 评测集，后接真实 provider。
-2. `teaching_mode` 枚举：explain / check / quiz / review / plan，是否还需要 `chat`/`meta`？
+2. `teaching_mode` 枚举已定：`explain / check / quiz / review / plan / chat / command`；`meta` 不单独存在，归入 plan/chat。`command` 的词表（skip / repeat / stop）还需要定。
 3. 侧边栏的"学习记录"是单独 tab，还是和计划/来源合并？
 4. PDF 解析器选型：Day 0 验证中文文本 PDF 的抽取质量；不锁库版本。
 5. 具体模型 ID / provider 版本：Day 0 实测后记录，不在文档里硬编码过时信息。
+6. quiz 的"掌握度建议"如何呈现：只在反馈里提示，还是给一个可点击的"更新 mastery"按钮？

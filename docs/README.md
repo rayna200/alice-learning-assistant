@@ -21,8 +21,10 @@ docs/
 │   ├── 2026-12-05-eng-review-v2.5.md          ← 工程评审
 │   ├── 2026-12-05-independent-checklist-v2.md ← 独立复审核对清单
 │   └── 2026-12-05-adversarial-review.md       ← 对抗评审记录（早期设计）
-└── test/
-    └── test-plan-v2.6.md             ← 测试计划（v3 的输入层增量见 OpenSpec change）
+├── test/
+│   └── test-plan-v2.6.md             ← 测试计划（v3 的输入层增量见 OpenSpec change）
+└── handoff/
+    └── 2026-12-09-knowledge-base-handoff.md  ← 知识库交接（换工作区先看这份）
 ```
 
 概念地图在项目根目录：`../concept-map.yaml`。
@@ -40,6 +42,7 @@ docs/
 | `review/2026-12-05-independent-checklist-v2.md` | 独立复审核对清单：C1-C2 / H1-H16 / M1-M5 / L1-L3 | 已全部 resolved |
 | `review/2026-12-05-adversarial-review.md` | 早期设计的对抗评审：修了什么、没修什么 | 历史记录 |
 | `test/test-plan-v2.6.md` | 测试计划：输入 → 预期 → 断言，含 fixtures | v2.6；PTT 专属用例在 v3 中退役 |
+| `handoff/2026-12-09-knowledge-base-handoff.md` | 知识库交接：已实现的上传入口、未完成的解析/检索、决策与下一步 | 2026-12-09 |
 | `../openspec/changes/add-continuous-voice-input/` | v3 输入层变更的 proposal / spec / design / tasks | 规划完成，待 apply |
 | `../concept-map.yaml` | 10 节点概念地图，你直接改 | v1 草稿，可编辑 |
 

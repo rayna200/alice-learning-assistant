@@ -57,7 +57,10 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
 
   const routed = route(userText);
   const phase = routed.phase;
-  db.prepare('UPDATE learning_units SET teaching_mode = ? WHERE id = ?').run(phase, unit.id);
+  db.prepare('UPDATE turns SET intent = ? WHERE id = ?').run(phase, turnId);
+  if (['explain', 'check', 'quiz', 'review', 'plan'].includes(phase)) {
+    db.prepare('UPDATE learning_units SET teaching_mode = ? WHERE id = ?').run(phase, unit.id);
+  }
   addEvent(db, { turnId, type: 'route', payload: routed });
 
   const pre = preface(phase, userText);
@@ -193,6 +196,7 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
     citations: composed.citations,
     warnings: composed.warnings ?? [],
     llm: composed.llm ?? { mode: 'mock' },
+    command: composed.command ?? null,
     trace,
     memory: {
       unit: ctx.memory.unit,

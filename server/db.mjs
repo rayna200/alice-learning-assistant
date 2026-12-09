@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS turns (
   id TEXT PRIMARY KEY,
   unit_id TEXT NOT NULL REFERENCES learning_units(id),
   mode TEXT NOT NULL DEFAULT 'text',
+  intent TEXT,
   status TEXT NOT NULL DEFAULT 'done',
   trace_ref TEXT,
   started_at TEXT NOT NULL,
@@ -153,6 +154,10 @@ export function openDb(path = DEFAULT_DB) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  const turnColumns = db.prepare('PRAGMA table_info(turns)').all();
+  if (!turnColumns.some((column) => column.name === 'intent')) {
+    db.exec('ALTER TABLE turns ADD COLUMN intent TEXT');
+  }
   seedProfile(db);
   seedPlan(db);
   return db;
