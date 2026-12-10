@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { buildMarkdownStructure, normalizeMarkdown, parseMarkdownBlocks } from './markdown.mjs';
+import { extractDocument } from './extract.mjs';
 import { chunkDocument } from './chunk.mjs';
 import {
   CHUNKER_VERSION,
@@ -27,7 +28,6 @@ import {
 } from './store.mjs';
 
 const EMBED_BATCH_SIZE = 8;
-const PARSER_VERSION = 'md-v1';
 
 function kbError(code, message = code) {
   const error = new Error(message);
@@ -50,21 +50,32 @@ export async function processIngestRun(db, run, provider) {
   try {
     const material = db.prepare('SELECT * FROM materials WHERE id = ?').get(run.material_id);
     if (!material) throw kbError('MATERIAL_NOT_FOUND');
-    if (material.format !== 'md') throw kbError('FORMAT_NOT_IMPLEMENTED', `format ${material.format}`);
+    if (!['md', 'html', 'txt', 'pptx'].includes(material.format)) {
+      throw kbError('FORMAT_NOT_IMPLEMENTED', `format ${material.format}`);
+    }
     const snapshot = getSnapshot(db, material.id);
     if (!snapshot) throw kbError('SNAPSHOT_NOT_FOUND');
     const artifact = db.prepare('SELECT * FROM artifacts WHERE hash = ?').get(snapshot.artifact_hash);
     if (!artifact) throw kbError('ARTIFACT_MISSING');
 
     updateRunProgress(db, run.id, 'extract', { processed: 0 });
-    const raw = await readFile(resolve(artifact.path), 'utf8');
-    const normalizedText = normalizeMarkdown(raw);
-    if (!normalizedText.trim()) throw kbError('MARKDOWN_EMPTY');
+    const buffer = await readFile(resolve(artifact.path));
+    const extracted = await extractDocument({
+      format: material.format,
+      buffer,
+      filename: material.filename,
+    });
+    const normalizedText = normalizeMarkdown(extracted.markdown);
+    if (!normalizedText.trim()) throw kbError('EXTRACT_EMPTY');
     addIngestEvent(db, {
       runId: run.id,
       stage: 'extract',
       event: 'extracted',
-      payload: { chars: normalizedText.length },
+      payload: {
+        chars: normalizedText.length,
+        format: material.format,
+        parser: extracted.parserVersion,
+      },
     });
 
     updateRunProgress(db, run.id, 'structure', { processed: 0 });
@@ -195,7 +206,7 @@ export async function processIngestRun(db, run, provider) {
         nextVersionNo,
         normalizedText,
         sha256Hex(normalizedText),
-        PARSER_VERSION,
+        extracted.parserVersion,
         NORMALIZATION_VERSION,
         nowIso(),
       );

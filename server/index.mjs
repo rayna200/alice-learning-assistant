@@ -17,6 +17,7 @@ import {
   createUploadedMaterial,
   getIndexState,
   getIngestRun,
+  getLibraryTree,
   getMaterialByHash,
   getMaterialTree,
   listMaterials,
@@ -42,7 +43,7 @@ const embeddingProvider = createOllamaEmbeddingProvider(embeddingConfig);
 const ingestWorker = startIngestWorker(db, { provider: embeddingProvider });
 const consoleHtml = readFileSync(new URL('./console.html', import.meta.url), 'utf8');
 const app = Fastify({ logger: false });
-await app.register(multipart, { limits: { fileSize: 30 * 1024 * 1024, files: 40 } });
+await app.register(multipart, { limits: { fileSize: 100 * 1024 * 1024, files: 40 } });
 app.addHook('onClose', async () => {
   ingestWorker.stop();
 });
@@ -74,6 +75,8 @@ app.get('/api/health', async () => {
 });
 
 app.get('/api/materials', async () => ({ materials: listMaterials(db) }));
+
+app.get('/api/library/tree', async () => ({ collections: getLibraryTree(db) }));
 
 app.get('/api/materials/:id/tree', async (req, reply) => {
   const tree = getMaterialTree(db, req.params.id);
@@ -117,7 +120,11 @@ app.post('/api/retrieval/preview', async (req, reply) => {
 app.post('/api/materials', async (req, reply) => {
   const saved = [];
   const errors = [];
-  const allowed = new Set(['.pdf', '.md', '.txt', '.html', '.htm']);
+  const allowed = new Set(['.pdf', '.md', '.txt', '.html', '.htm', '.pptx']);
+  const collectionTitle = typeof req.query.collection === 'string' ? req.query.collection.trim() : null;
+  const collectionFolder = typeof req.query.source_folder === 'string'
+    ? req.query.source_folder.trim()
+    : collectionTitle;
 
   try {
     for await (const part of req.parts()) {
@@ -168,6 +175,8 @@ app.post('/api/materials', async (req, reply) => {
         textChars: text ? text.length : null,
         contentHash: hash,
         storedPath,
+        collectionTitle,
+        collectionFolder,
       });
       if (created.duplicate) {
         saved.push({ ...created.material, duplicate: true, ingest_run_id: null });

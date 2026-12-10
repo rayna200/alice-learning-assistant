@@ -25,7 +25,7 @@ Related: `docs/design/current-v3.md`（INV-3/INV-9）、`docs/design/knowledge-i
 | 节点映射生成/复核 | ❌ 后续 | `node_mappings` 目前为空 |
 | 热点 / PDF / 联网 | ❌ 后续 | 入库侧也尚未接 |
 
-**实现状态（2026-12-09）**：`search_materials` 已切到 SQLite；dense + FTS5 + RRF、child-first + section 展开、coverage、引用、node fallback、移除 web 兜底均已实现。`npm test` 12/12；真实 bge-m3 评测见 §13.2。coverage 阈值仍是临时值，未宣称 calibrated。
+**实现状态（2026-12-10）**：`search_materials` 已切到 SQLite；dense + FTS5 + RRF、child-first + section 展开、coverage、引用、node fallback、移除 web 兜底均已实现。v1.1 增加“章=collection，可含多个 md/html/pptx 文档”，检索命中带 `collection_title + material_title`。`npm test` 15/15；真实 bge-m3 评测见 §13.2。coverage 阈值仍是临时值，未宣称 calibrated。
 
 ## 1. 目标与边界
 
@@ -50,7 +50,7 @@ Related: `docs/design/current-v3.md`（INV-3/INV-9）、`docs/design/knowledge-i
 
 检索只读 SQLite 的三级视图；不直接读解析/切块内部表。
 
-**ChildUnit（检索主索引）**：`chunk_id`、`parent_id(section_id)`、`chapter_id`、`document_version_id`、`heading_path`、`char_start/end`、`display_text`、`dense_vector`、`lexical_terms`、`token_count`、`trust_tier`、`published_at/fetched_at/expires_at`、`section_status/material_status`。
+**ChildUnit（检索主索引）**：`chunk_id`、`parent_id(section_id)`、`chapter_id`、`document_version_id`、`collection_id/collection_title`、`heading_path`、`char_start/end`、`display_text`、`dense_vector`、`lexical_terms`、`token_count`、`trust_tier`、`published_at/fetched_at/expires_at`、`section_status/material_status`。
 
 **ParentUnit（节父块）**：`section_id`、`chapter_id`、`document_version_id`、`heading_path`、`display_text`、`token_count`、`child_count`、`parent_vector`、`section_status`。
 
@@ -203,8 +203,8 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 
 ```text
 {kind:'material', chunk_id, heading, quote,
- material_id, material_title, chapter_id, chapter,
- section_id, section, heading_path, page,
+ material_id, material_title, collection_id, collection_title,
+ chapter_id, chapter, section_id, section, heading_path, page,
  document_version_id, char_start, char_end}
 ```
 
@@ -268,6 +268,12 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 - `npm run eval:retrieval`：Recall@6 **1.0**；材料外 zero **5/5**；hard negative 不判 full **5/5**；引用准确率 **1.0**；检索 p50 **91ms**。
 - coverage 标签是合成、未校准：`in-3` partial、部分 partial 用例被判 full/zero，已记录为 `coverage_mismatches`，不作为 calibrated 结论。
 - 真实验收仍需 40 章材料 + 5/5/5 标注后重新跑；在此之前保持 `RETRIEVAL_UNCALIBRATED`。
+
+**v1.1 真实语料（2026-12-10，5 章 / 13 文档）**
+
+- `tFull=0.60 / tPartial=0.45` 保守阈值：Recall@6 1.0；hard negative 不判 full 1.0；引用准确率 1.0；检索 p50 约 61ms。
+- 材料内 full 2/5、partial 3/5；材料外 zero 3/5、partial 2/5。
+- 结论：**不会把材料外问题判成 full**，但覆盖率区分仍不足；下一步需要 reranker 或真实 5/5/5 校准，不能声称“成熟检索”。
 
 ### 13.3 验收（v1）
 

@@ -8,10 +8,11 @@ Status: **DRAFT — v1 已收敛**
 
 | 能力 | 状态 |
 |---|---|
-| md 上传 → L0-L5 → 真实 BGE-M3 → ready | 已实现（`9f8c93d`） |
+| 章 = collection，可含多个文档 | 已实现（一个文件夹 = 一章） |
+| md / html / txt / pptx → L0-L5 → 真实 BGE-M3 → ready | 已实现 |
 | md 结构/切块/span/chunk ID/三级视图 | 已实现 |
 | 检索（`search_materials` 切 SQLite） | **已实现**：dense+FTS+RRF、child-first + section 展开、coverage、citations；真实 5/5/5 校准待做 |
-| PDF / txt / HTML ingest | 上传接收，解析/入库待接 |
+| PDF ingest | 上传接收，解析/入库待接 |
 | 热点/外部信息 | 未接；schema 预留 |
 | 5/5/5 检索校准 | 未做；v1 先带 `RETRIEVAL_UNCALIBRATED` |
 
@@ -28,7 +29,8 @@ Status: **DRAFT — v1 已收敛**
 
 | 名词 | 定义 |
 |---|---|
-| 基础材料（base） | 用户上传的教材；T0 信任；长期；引用到章/节/页 |
+| 基础材料（base） | 用户上传的 document（教材文件）；T0 信任；长期；引用到章/节/页 |
+| collection | 用户可见的“章 / 文件夹”；一个 collection 可含多个 document/material |
 | 热点（hotspot） | 外部定时采集的时效内容；T1-T3 信任；90 天 TTL；引用到 URL + 时间 |
 | section | 引用与上下文的最小结构单元；chunk 的父块 |
 | chunk | 检索的最小文本单元；一节可切多个 |
@@ -45,7 +47,7 @@ Status: **DRAFT — v1 已收敛**
 | 层 | 存什么 | 表 | 可变性 |
 |---|---|---|---|
 | L0 原始快照 | 原始上传字节 / HTTP 响应体 | `artifacts`、`snapshots` | 不可变，追加 |
-| L1 规范化文档 | 正文 + 结构树 + span | `document_versions`、`chapters`、`sections` | 按版本不可变 |
+| L1 规范化文档 | 正文 + 结构树 + span | `collections`、`materials`、`document_versions`、`chapters`、`sections` | 按版本不可变 |
 | L2 Chunk 图 | Chapter / Section / Child + span + 关系 | `chapters`、`sections`、`chunks`、`chunk_edges` | 派生，可重建 |
 | L3 向量 | Child/Section/Chapter embedding + 模型/版本 | `chunk_embeddings`、`section_embeddings`、`chapter_embeddings` | 派生，可重建 |
 | L4 溯源与策略 | Provenance / trust / freshness / review | `materials`、`sources`、`review_events`、`node_mappings`、`calibrations`、`knowledge_gaps` | 随状态变化/追加 |

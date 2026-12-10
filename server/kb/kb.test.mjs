@@ -222,6 +222,8 @@ test('migrates the old minimal materials table', () => {
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM artifacts').get().n, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM snapshots').get().n, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ingest_runs').get().n, 1);
-  assert.equal(db.prepare('SELECT version FROM schema_version').get().version, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM collections').get().n, 1);
+  assert.ok(material.collection_id);
+  assert.equal(db.prepare('SELECT MAX(version) AS v FROM schema_version').get().v, 2);
   db.close();
 });

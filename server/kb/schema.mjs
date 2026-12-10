@@ -1,6 +1,45 @@
 import { randomUUID } from 'node:crypto';
 
-export const KB_SCHEMA_VERSION = 1;
+export const KB_SCHEMA_VERSION = 2;
+
+function materialsTableSql(name = 'materials') {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('base','hotspot')),
+  source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+  collection_id TEXT REFERENCES collections(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  filename TEXT,
+  canonical_url TEXT,
+  format TEXT NOT NULL CHECK (format IN ('pdf','md','txt','html','pptx')),
+  size_bytes INTEGER,
+  text_chars INTEGER,
+  content_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN (
+    'pending','ready','failed',
+    'candidate','active','expired','rejected'
+  )),
+  trust_tier TEXT NOT NULL DEFAULT 'T0' CHECK (trust_tier IN ('T0','T1','T2','T3')),
+  published_at TEXT,
+  fetched_at TEXT,
+  expires_at TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  promoted INTEGER NOT NULL DEFAULT 0,
+  last_verified_at TEXT,
+  reviewed_at TEXT,
+  review_note TEXT,
+  error_code TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (
+    (kind = 'base' AND status IN ('pending','ready','failed') AND trust_tier = 'T0')
+    OR
+    (kind = 'hotspot' AND status IN ('candidate','active','expired','rejected','failed')
+     AND trust_tier IN ('T1','T2','T3'))
+  )
+);`;
+}
 
 const KB_SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -29,6 +68,17 @@ CREATE TABLE IF NOT EXISTS sources (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS collections (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  source_folder TEXT,
+  kind TEXT NOT NULL DEFAULT 'base' CHECK (kind IN ('base','hotspot')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_collections_folder
+  ON collections(source_folder) WHERE source_folder IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS artifacts (
   hash TEXT PRIMARY KEY,
   path TEXT NOT NULL,
@@ -37,41 +87,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS materials (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('base','hotspot')),
-  source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
-  title TEXT NOT NULL,
-  filename TEXT,
-  canonical_url TEXT,
-  format TEXT NOT NULL CHECK (format IN ('pdf','md','txt','html')),
-  size_bytes INTEGER,
-  text_chars INTEGER,
-  content_hash TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN (
-    'pending','ready','failed',
-    'candidate','active','expired','rejected'
-  )),
-  trust_tier TEXT NOT NULL DEFAULT 'T0' CHECK (trust_tier IN ('T0','T1','T2','T3')),
-  published_at TEXT,
-  fetched_at TEXT,
-  expires_at TEXT,
-  pinned INTEGER NOT NULL DEFAULT 0,
-  promoted INTEGER NOT NULL DEFAULT 0,
-  last_verified_at TEXT,
-  reviewed_at TEXT,
-  review_note TEXT,
-  error_code TEXT,
-  error_message TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  CHECK (
-    (kind = 'base' AND status IN ('pending','ready','failed') AND trust_tier = 'T0')
-    OR
-    (kind = 'hotspot' AND status IN ('candidate','active','expired','rejected','failed')
-     AND trust_tier IN ('T1','T2','T3'))
-  )
-);
+${materialsTableSql('materials')}
 CREATE UNIQUE INDEX IF NOT EXISTS ux_materials_hash ON materials(content_hash);
 CREATE INDEX IF NOT EXISTS ix_materials_kind_status ON materials(kind, status);
 CREATE INDEX IF NOT EXISTS ix_materials_expires ON materials(expires_at);
@@ -560,6 +576,77 @@ function migrateMaterialsV0(db) {
   db.exec('DROP TABLE materials_v0;');
 }
 
+function migrateMaterialsV2(db) {
+  if (!tableExists(db, 'materials')) return;
+  const columns = new Set(columnNames(db, 'materials'));
+  const sql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'materials'")
+    .get()?.sql ?? '';
+  if (columns.has('collection_id') && sql.includes("'pptx'")) return;
+
+  const newColumns = [
+    'id', 'kind', 'source_id', 'collection_id', 'title', 'filename', 'canonical_url',
+    'format', 'size_bytes', 'text_chars', 'content_hash', 'status', 'trust_tier',
+    'published_at', 'fetched_at', 'expires_at', 'pinned', 'promoted', 'last_verified_at',
+    'reviewed_at', 'review_note', 'error_code', 'error_message', 'created_at', 'updated_at',
+  ];
+  const selectList = newColumns
+    .map((column) => (columns.has(column) ? column : 'NULL'))
+    .join(', ');
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.exec('DROP VIEW IF EXISTS child_unit;');
+    db.exec('DROP VIEW IF EXISTS parent_unit;');
+    db.exec('DROP VIEW IF EXISTS chapter_unit;');
+    db.exec('DROP TABLE IF EXISTS materials_v2_new;');
+    db.exec(materialsTableSql('materials_v2_new'));
+    db.prepare(
+      `INSERT INTO materials_v2_new (${newColumns.join(', ')})
+       SELECT ${selectList} FROM materials`,
+    ).run();
+    db.exec('DROP TABLE materials;');
+    db.exec('ALTER TABLE materials_v2_new RENAME TO materials;');
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ux_materials_hash ON materials(content_hash);');
+    db.exec('CREATE INDEX IF NOT EXISTS ix_materials_kind_status ON materials(kind, status);');
+    db.exec('CREATE INDEX IF NOT EXISTS ix_materials_expires ON materials(expires_at);');
+    db.exec('CREATE INDEX IF NOT EXISTS ix_materials_collection ON materials(collection_id);');
+    const violations = db.prepare('PRAGMA foreign_key_check').all();
+    if (violations.length > 0) {
+      throw new Error(`FK_VIOLATION ${JSON.stringify(violations.slice(0, 3))}`);
+    }
+    db.exec('COMMIT;');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // ignore rollback failure
+    }
+    throw error;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+function backfillCollections(db) {
+  const rows = db
+    .prepare('SELECT id, title, filename FROM materials WHERE collection_id IS NULL')
+    .all();
+  if (rows.length === 0) return;
+  const insert = db.prepare(
+    `INSERT INTO collections (id, title, source_folder, kind, created_at, updated_at)
+     VALUES (?, ?, NULL, 'base', ?, ?)`,
+  );
+  const update = db.prepare('UPDATE materials SET collection_id = ? WHERE id = ?');
+  for (const row of rows) {
+    const ts = now();
+    const collectionId = `col_${randomUUID()}`;
+    insert.run(collectionId, row.title || row.filename || '未命名章', ts, ts);
+    update.run(collectionId, row.id);
+  }
+}
+
 export function migrateKb(db) {
   const hasOldMaterials = tableExists(db, 'materials');
   if (hasOldMaterials) {
@@ -569,6 +656,10 @@ export function migrateKb(db) {
     }
   }
   db.exec(KB_SCHEMA);
+  migrateMaterialsV2(db);
+  db.exec(KB_SCHEMA);
+  backfillCollections(db);
+  db.exec('CREATE INDEX IF NOT EXISTS ix_materials_collection ON materials(collection_id);');
   db.prepare('INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)').run(
     KB_SCHEMA_VERSION,
     now(),

@@ -18,6 +18,9 @@ type Material = {
   text_chars?: number | null;
   created_at?: string;
   duplicate?: boolean;
+  collection_id?: string | null;
+  collection_title?: string | null;
+  collection_source_folder?: string | null;
   ingest_run_id?: string | null;
   ingest_status?: string | null;
   ingest_stage?: string | null;
@@ -84,7 +87,7 @@ type ChatMessage = {
 
 const INITIAL_MESSAGE: ChatMessage = {
   role: 'assistant',
-  text: '我在。这是 walking skeleton：回合、工具、trace、记忆、计划是真的；md 材料现在会走真实 BGE-M3 入库，检索仍暂时走 fixtures。',
+  text: '我在。这是 walking skeleton：回合、工具、trace、记忆、计划是真的；md / html / pptx 会走真实 BGE-M3 入库，检索已接 SQLite，引用来自真实 chunk。',
   meta: '爱丽丝 · idle',
 };
 
@@ -146,6 +149,7 @@ export default function AgentSidebar() {
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
+  const [collectionName, setCollectionName] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -216,7 +220,11 @@ export default function AgentSidebar() {
     try {
       const form = new FormData();
       for (const file of files) form.append('files', file);
-      const res = await fetch('/api/materials', { method: 'POST', body: form });
+      const collection = collectionName.trim();
+      const query = collection
+        ? `?collection=${encodeURIComponent(collection)}&source_folder=${encodeURIComponent(collection)}`
+        : '';
+      const res = await fetch(`/api/materials${query}`, { method: 'POST', body: form });
       const data = (await res.json().catch(() => ({}))) as {
         materials?: Material[];
         errors?: { filename: string; error: string }[];
@@ -291,6 +299,21 @@ export default function AgentSidebar() {
     void send(text);
   }
 
+  const materialGroups: { id: string; title: string; items: Material[] }[] = [];
+  const groupIndex = new Map<string, number>();
+  for (const material of materials) {
+    const key = material.collection_id || '__unfiled__';
+    if (!groupIndex.has(key)) {
+      groupIndex.set(key, materialGroups.length);
+      materialGroups.push({
+        id: key,
+        title: material.collection_title || '未分章',
+        items: [],
+      });
+    }
+    materialGroups[groupIndex.get(key)!].items.push(material);
+  }
+
   return (
     <aside className="agent-sidebar">
       <header className="agent-sidebar-head">
@@ -301,6 +324,12 @@ export default function AgentSidebar() {
 
       <section className="agent-card agent-dropzone-card">
         <h3>知识库</h3>
+        <input
+          className="agent-collection-input"
+          value={collectionName}
+          onChange={(event) => setCollectionName(event.target.value)}
+          placeholder="章 / 文件夹名称（可选，留空按文件分章）"
+        />
         <div
           className={`agent-dropzone ${dragging ? 'dragging' : ''} ${uploading ? 'uploading' : ''}`}
           role="button"
@@ -321,12 +350,12 @@ export default function AgentSidebar() {
           }}
         >
           <strong>{uploading ? '上传中…' : '把材料拖到这里'}</strong>
-          <span>md 已接 BGE-M3 入库 · PDF / txt / HTML 待接</span>
+          <span>md / html / pptx 可入库 · PDF 待接</span>
           <input
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".pdf,.md,.txt,.html,.htm"
+            accept=".md,.txt,.html,.htm,.pptx,.pdf"
             hidden
             onChange={(event) => {
               const files = Array.from(event.target.files ?? []);
@@ -336,25 +365,36 @@ export default function AgentSidebar() {
           />
         </div>
         {uploadError && <p className="agent-error">{uploadError}</p>}
-        {materials.length > 0 && (
-          <ul className="agent-material-list">
-            {materials.slice(0, 8).map((material) => (
-              <li key={material.id}>
-                <span className="agent-material-name" title={material.filename}>
-                  {material.filename}
-                </span>
-                <span
-                  className={`agent-status ${material.status}`}
-                  title={material.error_message ?? undefined}
-                >
-                  {materialStatusLabel(material)}
-                </span>
-                <span className="agent-muted">{formatSize(material.size_bytes)}</span>
-              </li>
+        {materialGroups.length > 0 && (
+          <div className="agent-collection-list">
+            {materialGroups.map((group) => (
+              <div key={group.id} className="agent-collection">
+                <p className="agent-collection-title">
+                  {group.title}
+                  <span className="agent-muted">{group.items.length} 个文档</span>
+                </p>
+                <ul className="agent-material-list">
+                  {group.items.map((material) => (
+                    <li key={material.id}>
+                      <span className="agent-material-name" title={material.filename}>
+                        {material.title || material.filename}
+                      </span>
+                      <span
+                        className={`agent-status ${material.status}`}
+                        title={material.error_message ?? undefined}
+                      >
+                        {materialStatusLabel(material)}
+                      </span>
+                      <span className="agent-muted">
+                        {material.format.toUpperCase()} · {formatSize(material.size_bytes)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             ))}
-          </ul>
+          </div>
         )}
-        {materials.length > 8 && <p className="agent-muted">还有 {materials.length - 8} 个文件…</p>}
       </section>
 
       <div className="agent-transcript" ref={transcriptRef}>

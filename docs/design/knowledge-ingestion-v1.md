@@ -11,16 +11,19 @@ Related: `docs/design/current-v3.md`（LOCKED）、`docs/design/agent-infrastruc
 
 ## 0. 先看这页
 
-### 0.0 实现状态（2026-12-09）
+### 0.0 实现状态（2026-12-10，v1.1）
 
 | 能力 | 状态 |
 |---|---|
-| md 上传 → L0-L5 → bge-m3 → ready | **已实现**（`9f8c93d`） |
+| **章 = collection，可含多个 document** | **已实现**：一个文件夹 = 一章；章下多 md/html/pptx |
+| md / html / txt / pptx 上传 → L0-L5 → bge-m3 → ready | **已实现**（md/html/txt/pptx parser） |
 | md 结构/切块/span/chunk ID | 已实现 |
 | 真实 BGE-M3（Ollama 0.40.21） | 已实现；1024d，短 query p50 87ms |
-| PDF / txt / HTML 解析入库 | 未接；上传会接收，状态 pending |
+| PDF 解析入库 | 未接；上传会接收，状态 pending |
 | 热点采集/外部信息 | 未接；表结构预留 |
 | 检索（`search_materials`） | 已实现：SQLite + dense/FTS/RRF + section 展开 + coverage + citations；真实 5/5/5 校准待做 |
+
+> **v1.1 结构升级**：`collections` 表作为“章”，`materials.collection_id` 指向章；一个章可包含多个文档。`chapters/sections/chunks` 仍是文档内部结构；检索引用带 `collection_title + material_title + section`。
 
 ### 0.1 知识库有两条摄入线
 
@@ -28,7 +31,7 @@ Related: `docs/design/current-v3.md`（LOCKED）、`docs/design/agent-infrastruc
 |---|---|---|
 | 从哪里来 | 用户上传 PDF / md / txt / HTML | 外部源：官方博客/文档、arXiv、GitHub Releases、用户提交的 URL |
 | 用途 | 系统学习、讲解、测验、长期引用 | 保持时效、补充教材没覆盖的新内容 |
-| 结构 | 一个文件 = 一章；章下有节 | 一篇文章 = 一章；标题下分节 |
+| 结构 | 一个 collection（文件夹）= 一章；章下可含多个文档；文档内标题成节 | 一篇文章 = 一章；标题下分节 |
 | 生命周期 | 长期；用户删除/重导入才变 | 默认 90 天 TTL；过期退出索引 |
 | 信任级别 | 最高（用户提供） | 按来源分层；永远标注来源和时间 |
 | 检索地位 | 主 | 次；不能冒充教材 |
@@ -103,7 +106,7 @@ flowchart TD
 - OCR、扫描件、公式/图片结构化；
 - 表格行列结构还原（表格只按纯文本抽取，见 §7.8）；
 - 开放式全网爬虫；只允许"来源注册表"里的源；
-- 一个文件拆多章（一个文件 = 一章；多章 PDF 明确不支持）；
+- 一个 collection/章 包含多个文档；不支持一个文档拆多章；
 - 在线查询时实时抓网页（热点是后台定时摄入，见 §10.5）；
 - 自动改写教材内容、自动摘要替代原文。
 
@@ -111,15 +114,15 @@ flowchart TD
 
 ### 2.1 基础学习材料（用户上传）
 
-- 格式：PDF / md / txt / HTML。
-- v1 实现：**md**；PDF/txt/HTML 仍接收，但 ingest 待接。
-- 大小：PDF ≤30MB；md/txt/html ≤5MB；≤40 文件/批；≤300MB/批；单文件流式落盘，不在内存聚合。
+- 格式：PDF / md / txt / HTML / PPTX。
+- v1.1 实现：**md / html / txt / pptx**；PDF 仍接收，但 ingest 待接。
+- 大小：PDF ≤30MB；文本类 md/txt/html ≤5MB；PPTX ≤100MB；≤40 文件/批；单文件流式落盘，不在内存聚合。
 - 规模：约 40 章，分次、批量导入。
 - 前提：文本型 PDF；扫描件拒绝（`UNSUPPORTED_SCANNED_PDF`）。
-- 结构假设：一个文件 = 一章；章内有节；节标题来自 PDF 大纲/字体/编号，失败则段落回退。
+- 结构假设：**一个 collection（文件夹）= 一章，可含多个 document**；document 内部标题层级成节；章标题来自文件夹（可手改）。
 - 信任：T0（用户提供），最高。
 - 生命周期：长期；重导入/删除由用户触发。
-- 引用：材料 → 章 → 节 → 页码（可选）。
+- 引用：章（collection）→ 文档（material）→ 节（section）→ 页码（可选）。
 
 ### 2.2 实时知识热点（外部注入）
 
@@ -331,9 +334,9 @@ Document
 
 ### 6.1 基础材料
 
-- **一个文件 = 一章**；章标题回退链：PDF 大纲一级标题 → 首个标题行 → 文件名。
-- **节**：章内标题层级（大纲二级/三级、md `##`、HTML `h2-h4`、编号规则）；无法识别时按段落分组回退。
-- **heading_path**：例如 `第2章 RAG 基础 / 2.2 检索增强生成`；引用和 embedding 前缀都用它。
+- **一个 collection（文件夹）= 一章**，章下可含多个 document；章标题来自文件夹/用户输入；document 内部 H1 作为文档标题，节来自 H2-H4；无法识别时按段落回退。
+- **节**：document 内标题层级（md `##`、HTML `h2-h4`、PPTX 按 slide、编号规则）；无法识别时按段落分组回退。
+- **heading_path**：例如 `05prompt工程 / Prompt Engineering 课堂笔记 / 提示词构成要素`；引用和 embedding 前缀都用它。
 - **标题覆盖**：用户可改显示标题；身份计算仍用抽取标题路径（见 §7.6）。
 - **页码**：节记录 `page_start/page_end`；引用可带页码。
 
@@ -347,16 +350,17 @@ Document
 
 | 层级 | 优先 | 回退 1 | 回退 2 | 最后 |
 |---|---|---|---|---|
-| 章 | PDF 大纲一级 / md h1 / html h1 | 首个大字号标题行 | 文件名 | 文件名 |
-| 节 | 大纲二级 / md h2-h4 / html h2-h4 | 字号≥正文 1.15 倍且加粗 | 编号规则 `^\d+(\.\d+)*` | 段落分组（"未命名节 1..N"） |
+| 章（collection） | 文件夹名 / 用户输入 | 文件夹名 | 未命名章 | 未命名章 |
+| 文档（material） | 文件名 / md h1 / html h1 | 首个标题行 | 文件名 | 文件名 |
+| 节 | md h2-h4 / html h2-h4 / PPTX slide | 字号≥正文 1.15 倍且加粗 | 编号规则 `^\d+(\.\d+)*` | 段落分组（"未命名节 1..N"） |
 
-- 段落回退：按空行/段落聚合，每节约 500-800 token；不跨章。
+- 段落回退：按空行/段落聚合，每节约 500-800 token；不跨文档。
 - 回退节支持重命名、相邻合并；拆分/插入 v1 不做。
-- 多章 PDF：v1 不支持；检测到多个一级标题时记 `MULTI_CHAPTER_FILE` warning，只取首个作为章标题。
+- 一个文档多章：v1 不支持；检测到多个一级标题时记 `MULTI_CHAPTER_FILE` warning，只取首个作为文档标题。
 
 ### 6.4 结构身份
 
-- **chapter id**：`ch_` + hash(`document_version_id + ordinal`)；v1 一个文件一章，但按 L1 版本隔离。
+- **chapter id**：`ch_` + hash(`document_version_id + ordinal`)；v1 一个 document 一个内部 chapter，collection 才是用户可见的“章”，按 L1 版本隔离。
 - **section id**：`sec_` + hash(`document_version_id + normalized_heading_path`)；段落回退用 `document_version_id + 正文哈希 + 顺序消歧`。
 - **chunk id**：内容哈希（`material_id + heading_path + canonical_text + chunker_version + normalization_version`），**不含 document_version_id**；未变文本跨版本复用 ID/embedding。
 - **同一标题重复**：追加 `#2`、`#3` 消歧后再算 ID。
@@ -711,7 +715,8 @@ PRAGMA busy_timeout = 5000;
 |---|---|
 | `sources` | 热点来源注册表 |
 | `artifacts` | 原始文件/快照字节（内容寻址） |
-| `materials` | 基础材料 + 热点文章（`kind` 区分） |
+| `collections` | 章 / 文件夹；一个章可含多个 document |
+| `materials` | 文档（基础材料 + 热点文章，`kind` 区分），`collection_id` 指向章 |
 | `snapshots` | 每次上传/抓取的原始快照（L0，多版本） |
 | `document_versions` | 规范化文档（L1，按版本不可变） |
 | `chapters` | 章（v1 一个文件/文章一章，按版本） |
@@ -770,14 +775,26 @@ CREATE TABLE IF NOT EXISTS artifacts (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS collections (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  source_folder TEXT,
+  kind TEXT NOT NULL DEFAULT 'base' CHECK (kind IN ('base','hotspot')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_collections_folder
+  ON collections(source_folder) WHERE source_folder IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS materials (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('base','hotspot')),
   source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+  collection_id TEXT REFERENCES collections(id) ON DELETE SET NULL,
   title TEXT NOT NULL,
   filename TEXT,
   canonical_url TEXT,
-  format TEXT NOT NULL CHECK (format IN ('pdf','md','txt','html')),
+  format TEXT NOT NULL CHECK (format IN ('pdf','md','txt','html','pptx')),
   size_bytes INTEGER,
   text_chars INTEGER,
   content_hash TEXT NOT NULL,
@@ -808,6 +825,7 @@ CREATE TABLE IF NOT EXISTS materials (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_materials_hash ON materials(content_hash);
 CREATE INDEX IF NOT EXISTS ix_materials_kind_status ON materials(kind, status);
 CREATE INDEX IF NOT EXISTS ix_materials_expires ON materials(expires_at);
+CREATE INDEX IF NOT EXISTS ix_materials_collection ON materials(collection_id);
 
 CREATE TABLE IF NOT EXISTS snapshots (
   id TEXT PRIMARY KEY,
@@ -1411,18 +1429,19 @@ WHERE cu.version_status = 'ready'
 
 ```text
 source（热点注册表）
-  └── document（基础材料或热点文章，存储为 materials 行）
-        ├── snapshot（L0 原始内容，多版本，不可变）
-        ├── document_version（L1 规范化文档，按版本不可变）
-        │     ├── chapter（可检索父级）
-        │     │     ├── chapter_embedding（L3 章向量）
-        │     │     └── section（父级，span 指向 L1 正文）
-        │     │           ├── section_embedding（L3 节向量）
-        │     │           └── chunk（child，span + 物化文本）
-        │     │                 ├── chunk_edges（L2 关系）
-        │     │                 └── chunk_embedding（L3）
-        ├── ingest_run（L5）→ ingest_events（append-only）
-        └── node_mapping（L4）
+  └── collection（章 / 文件夹；一个章可含多个文档）
+        └── document（基础材料或热点文章，存储为 materials 行）
+              ├── snapshot（L0 原始内容，多版本，不可变）
+              ├── document_version（L1 规范化文档，按版本不可变）
+              │     ├── chapter（文档内部章根）
+              │     │     ├── chapter_embedding（L3 章向量）
+              │     │     └── section（父级，span 指向 L1 正文）
+              │     │           ├── section_embedding（L3 节向量）
+              │     │           └── chunk（child，span + 物化文本）
+              │     │                 ├── chunk_edges（L2 关系）
+              │     │                 └── chunk_embedding（L3）
+              ├── ingest_run（L5）→ ingest_events（append-only）
+              └── node_mapping（L4）
 ```
 
 ### 9.2 基础材料 vs 热点的字段差异
@@ -1431,6 +1450,7 @@ source（热点注册表）
 |---|---|---|
 | `kind`（document_kind） | base | hotspot |
 | `source_id` | 无（用户上传） | 来源注册表 id |
+| `collection_id` | 章 / 文件夹 id（一个章可含多个文档） | 章 / 文件夹 id |
 | `trust_tier` | T0 | T1/T2/T3 |
 | `canonical_url` | 无 | 有 |
 | `published_at` | 可选（PDF 内日期） | 必须有 |

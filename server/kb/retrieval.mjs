@@ -12,8 +12,8 @@ const RETRIEVAL_DEFAULTS = {
   sectionTop: 4,
   maxPerSection: 2,
   sectionTokenBudget: 1200,
-  tFull: 0.53,
-  tPartial: 0.38,
+  tFull: 0.60,
+  tPartial: 0.45,
   minTermCoverage: 0.2,
   minZeroTermCoverage: 0.15,
   maxCitations: 3,
@@ -91,12 +91,14 @@ function denseCandidates(db, { queryVector, active, nodeScope, now, limit }) {
               s.heading_path, s.title AS section_title,
               ch.id AS chapter_id, ch.title AS chapter_title,
               m.id AS material_id, m.title AS material_title, m.trust_tier,
+              col.id AS collection_id, col.title AS collection_title,
               m.published_at, m.fetched_at, m.expires_at,
               ce.vector
        FROM chunks c
        JOIN sections s ON s.id = c.section_id
        JOIN chapters ch ON ch.id = s.chapter_id
        JOIN materials m ON m.id = ch.material_id
+       LEFT JOIN collections col ON col.id = m.collection_id
        JOIN document_versions dv ON dv.id = c.document_version_id
        JOIN chunk_embeddings ce
          ON ce.chunk_id = c.id
@@ -139,6 +141,7 @@ function lexicalCandidates(db, { query, nodeScope, now, limit }) {
               s.heading_path, s.title AS section_title,
               ch.id AS chapter_id, ch.title AS chapter_title,
               m.id AS material_id, m.title AS material_title, m.trust_tier,
+              col.id AS collection_id, col.title AS collection_title,
               m.published_at, m.fetched_at, m.expires_at,
               bm25(chunk_fts) AS fts_rank
        FROM chunk_fts
@@ -146,6 +149,7 @@ function lexicalCandidates(db, { query, nodeScope, now, limit }) {
        JOIN sections s ON s.id = c.section_id
        JOIN chapters ch ON ch.id = s.chapter_id
        JOIN materials m ON m.id = ch.material_id
+       LEFT JOIN collections col ON col.id = m.collection_id
        JOIN document_versions dv ON dv.id = c.document_version_id
        WHERE chunk_fts MATCH ?
          AND dv.is_current = 1 AND dv.status = 'ready'
@@ -168,6 +172,8 @@ function toHit(row) {
     document_version_id: row.document_version_id,
     material_id: row.material_id,
     material_title: row.material_title,
+    collection_id: row.collection_id ?? null,
+    collection_title: row.collection_title ?? row.material_title,
     chapter: row.chapter_title,
     section: row.section_title,
     heading: row.heading_path,
@@ -305,6 +311,8 @@ export function buildCitations(hits, { max = 3, quoteChars = 120 } = {}) {
       quote,
       material_id: hit.material_id,
       material_title: hit.material_title,
+      collection_id: hit.collection_id ?? null,
+      collection_title: hit.collection_title ?? hit.material_title,
       chapter_id: hit.chapter_id,
       chapter: hit.chapter,
       section_id: hit.section_id,
@@ -323,7 +331,7 @@ export function buildCitations(hits, { max = 3, quoteChars = 120 } = {}) {
 
 function termCoverageFor(hit, terms) {
   if (!hit || terms.length === 0) return 0;
-  const haystack = `${hit.text ?? ''} ${hit.heading_path ?? ''}`.toLowerCase();
+  const haystack = `${hit.text ?? ''} ${hit.heading_path ?? ''} ${hit.collection_title ?? ''}`.toLowerCase();
   return terms.filter((term) => haystack.includes(term.toLowerCase())).length / terms.length;
 }
 
