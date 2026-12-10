@@ -9,13 +9,22 @@
     "preview": "vite preview",
     "agent": "node --env-file-if-exists=.env server/index.mjs",
     "agent:smoke": "node scripts/agent-smoke.mjs",
-    "stack": "node scripts/dev-stack.mjs"
+    "stack": "node scripts/dev-stack.mjs",
+    "test": "node --test",
+    "eval:retrieval": "node --env-file-if-exists=.env scripts/retrieval-eval.mjs",
+    "calibrate:retrieval": "node --env-file-if-exists=.env scripts/calibrate-retrieval.mjs",
+    "cleanup:library": "node scripts/cleanup-library.mjs",
+    "rerank:bench": "node --env-file-if-exists=.env scripts/rerank-bench.mjs",
+    "import:library": "node scripts/import-library.mjs"
   },
   "dependencies": {
     "@fastify/multipart": "^10.1.9",
+    "@huggingface/transformers": "^4.3.2",
     "@pixiv/three-vrm": "^3.6.1",
     "fastify": "^5.12.8",
-    "pdf-parse": "^2.4.5",
+    "jszip": "^3.10.2",
+    "node-html-parser": "^9.0.17",
+    "pdfjs-dist": "^5.7.284",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "three": "^0.187.0"

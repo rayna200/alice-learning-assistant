@@ -2,12 +2,13 @@ import { resolve } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import {
   freshDb,
-  insertMaterial,
   createConversation,
   createUnit,
   getChunksByIds,
 } from '../server/db.mjs';
-import { ingestMaterial } from '../server/kb.mjs';
+import { createUploadedMaterial } from '../server/kb/store.mjs';
+import { createOllamaEmbeddingProvider, loadEmbeddingConfig } from '../server/kb/embed.mjs';
+import { processNextIngestRun } from '../server/kb/ingest.mjs';
 import { createGroundedQuizSession } from '../server/quiz.mjs';
 import { judgeQuestion, JUDGE_MODEL } from '../server/providers/ollama.mjs';
 
@@ -23,22 +24,27 @@ if (!process.env.JUDGE_BASE_URL && process.env.ALLOW_OLLAMA_JUDGE !== '1') {
 }
 
 const db = freshDb(DB_PATH);
-insertMaterial(db, {
+const created = createUploadedMaterial(db, {
   id: 'mat_eval_rag',
   title: 'RAG 产品化指南',
   filename: 'rag-product.md',
   format: 'md',
   sizeBytes: 0,
-  status: 'ready',
   textChars: null,
   contentHash: `eval-hash-${Date.now()}`,
   storedPath: MATERIAL_PATH,
+  collectionTitle: 'RAG 产品化指南',
 });
-const stats = await ingestMaterial(
-  db,
-  db.prepare('SELECT * FROM materials WHERE id = ?').get('mat_eval_rag'),
-);
-console.log('ingest:', stats);
+const provider = createOllamaEmbeddingProvider(loadEmbeddingConfig(process.env));
+let ingestResult = null;
+while (await processNextIngestRun(db, provider)) {
+  ingestResult = 'ok';
+}
+console.log('ingest:', { material: created.material.id, result: ingestResult });
+const material = db.prepare('SELECT * FROM materials WHERE id = ?').get('mat_eval_rag');
+if (material.status !== 'ready') {
+  throw new Error(`INGEST_FAILED: ${material.error_code ?? material.status} ${material.error_message ?? ''}`);
+}
 
 const sessions = [];
 for (let index = 0; index < 2; index += 1) {

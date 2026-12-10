@@ -14,6 +14,8 @@ import {
 } from './db.mjs';
 import { compose as composeMock, affectFor, preface, route } from './mock-llm.mjs';
 import { mimoEnabled, mimoCompose, mimoComposeStream } from './providers/mimo.mjs';
+import { ollamaChatEnabled, ollamaCompose } from './providers/ollama-chat.mjs';
+import { buildCitations } from './kb/retrieval.mjs';
 import {
   getPlan,
   recall,
@@ -60,20 +62,42 @@ function toActiveQuestion(question, sessionId, mode) {
   };
 }
 
+function buildRetrievalQuery(userText, recentTurns) {
+  const previous = recentTurns.at(-1);
+  if (!previous?.user_text) return userText;
+  const followUp = /^(为什么|那|这|它|他|她|继续|还有|然后|所以|具体|举个例子|展开|再说|呢)/u.test(
+    userText.trim(),
+  );
+  return followUp ? `${previous.user_text} ${userText}` : userText;
+}
+
 async function composeAnswer(args) {
-  if (mimoEnabled() && (args.phase === 'explain' || args.phase === 'chat')) {
-    try {
-      return await mimoCompose(args);
-    } catch (error) {
+  const providers = [];
+  if (mimoEnabled()) providers.push({ compose: mimoCompose, warning: 'MIMO_FALLBACK' });
+  if (ollamaChatEnabled()) providers.push({ compose: ollamaCompose, warning: 'OLLAMA_FALLBACK' });
+
+  if (args.phase === 'explain' || args.phase === 'chat') {
+    let lastError = null;
+    let lastWarning = null;
+    for (const provider of providers) {
+      try {
+        return await provider.compose(args);
+      } catch (error) {
+        lastError = error;
+        lastWarning = provider.warning;
+      }
+    }
+    if (lastWarning) {
       const fallback = composeMock(args);
-      fallback.warnings = [...(fallback.warnings ?? []), 'MIMO_FALLBACK'];
+      fallback.warnings = [...(fallback.warnings ?? []), lastWarning];
       fallback.llm = {
         mode: 'mock',
-        reason: error instanceof Error ? error.message : String(error),
+        reason: lastError instanceof Error ? lastError.message : String(lastError),
       };
       return fallback;
     }
   }
+
   const result = composeMock(args);
   result.llm = { mode: 'mock' };
   return result;
@@ -91,23 +115,32 @@ async function composeAnswerStream(args, onDelta) {
     emitted = true;
     onDelta(delta);
   };
+  const providerPhase = args.phase === 'explain' || args.phase === 'chat';
+  let fallbackWarning = null;
+  let fallbackReason = null;
 
-  if (mimoEnabled() && (args.phase === 'explain' || args.phase === 'chat')) {
+  if (mimoEnabled() && providerPhase) {
     try {
       return await mimoComposeStream({ ...args, onDelta: emit });
     } catch (error) {
       if (emitted) throw error;
-      const fallback = composeMock(args);
-      for (const chunk of chunkText(fallback.answer)) {
+      fallbackWarning = 'MIMO_FALLBACK';
+      fallbackReason = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  if (ollamaChatEnabled() && providerPhase) {
+    try {
+      const result = await ollamaCompose(args);
+      for (const chunk of chunkText(result.answer)) {
         emit(chunk);
         await new Promise((resolve) => setTimeout(resolve, 12));
       }
-      fallback.warnings = [...(fallback.warnings ?? []), 'MIMO_FALLBACK'];
-      fallback.llm = {
-        mode: 'mock',
-        reason: error instanceof Error ? error.message : String(error),
-      };
-      return fallback;
+      return result;
+    } catch (error) {
+      if (emitted) throw error;
+      fallbackWarning = 'OLLAMA_FALLBACK';
+      fallbackReason = error instanceof Error ? error.message : String(error);
     }
   }
 
@@ -116,11 +149,25 @@ async function composeAnswerStream(args, onDelta) {
     emit(chunk);
     await new Promise((resolve) => setTimeout(resolve, 12));
   }
-  result.llm = { mode: 'mock' };
+  if (fallbackWarning) {
+    result.warnings = [...(result.warnings ?? []), fallbackWarning];
+    result.llm = { mode: 'mock', reason: fallbackReason };
+  } else {
+    result.llm = { mode: 'mock' };
+  }
   return result;
 }
 
-export async function runTurn(db, { unitId, userText, mode = 'text', onDelta, onEvent }) {
+export async function runTurn(db, {
+  unitId,
+  userText,
+  mode = 'text',
+  embeddingProvider = null,
+  retrievalConfig = null,
+  reranker = null,
+  onDelta,
+  onEvent,
+}) {
   const started = performance.now();
   const ctx = getUnitContext(db, unitId);
   const { unit, conversation } = ctx;
@@ -388,18 +435,28 @@ export async function runTurn(db, { unitId, userText, mode = 'text', onDelta, on
       { scope: 'unit' },
       () => recall({ db, unit, conversation, scope: 'unit' }),
     );
-  } else if (phase === 'explain') {
-    observations.materials = await callTool(
+  } else if (
+    routed.needsKnowledge &&
+    ['explain', 'check', 'chat'].includes(phase)
+  ) {
+    const topK = phase === 'check' ? 4 : 6;
+    const query = buildRetrievalQuery(userText, ctx.recentTurns);
+    const retrieval = await callTool(
       'search_materials',
-      { query: userText, node_id: unit.node_id, top_k: 6 },
-      () => searchMaterials({ db, query: userText, nodeId: unit.node_id, topK: 6 }),
+      { query, node_id: null, top_k: topK },
+      () => searchMaterials({
+        db,
+        query,
+        nodeId: null,
+        topK,
+        provider: embeddingProvider,
+        config: retrievalConfig,
+        reranker,
+      }),
     );
-  } else if (phase === 'check') {
-    observations.materials = await callTool(
-      'search_materials',
-      { query: userText, node_id: unit.node_id, top_k: 4 },
-      () => searchMaterials({ db, query: userText, nodeId: unit.node_id, topK: 4 }),
-    );
+    observations.retrieval = retrieval;
+    observations.coverage = retrieval?.coverage ?? 'zero';
+    observations.materials = retrieval && retrieval.coverage !== 'zero' ? (retrieval.hits ?? []) : [];
   }
 
   const composeArgs = {
@@ -416,6 +473,23 @@ export async function runTurn(db, { unitId, userText, mode = 'text', onDelta, on
   const composed = onDelta
     ? await composeAnswerStream(composeArgs, onDelta)
     : await composeAnswer(composeArgs);
+  if (observations.retrieval?.warnings?.length) {
+    composed.warnings = [
+      ...new Set([...(composed.warnings ?? []), ...observations.retrieval.warnings]),
+    ];
+  }
+  if (observations.retrieval && ['explain', 'chat'].includes(phase)) {
+    const coverage = observations.retrieval.coverage;
+    if (coverage === 'zero') {
+      composed.answer = '这份资料里没讲这个点，我也不想编。要不要换一个材料或节点，或者让我用通用知识做个简短回答？';
+      composed.speech = '这份资料里没讲，我不想编；要不要换材料或节点？';
+      composed.citations = [];
+    } else if (composed.source_hits?.length) {
+      composed.citations = buildCitations(composed.source_hits, { max: 3 });
+    } else {
+      composed.citations = observations.retrieval.citations ?? [];
+    }
+  }
   trace.llm = composed.llm;
   addEvent(db, { turnId, type: 'llm_compose', payload: composed.llm ?? { mode: 'mock' } });
 
@@ -428,7 +502,7 @@ export async function runTurn(db, { unitId, userText, mode = 'text', onDelta, on
   });
   addEvent(db, { turnId, type: 'compose', payload: { phase, citations: composed.citations.length } });
 
-  if (phase === 'explain' && observations.materials?.length > 0) {
+  if (['explain', 'chat'].includes(phase) && observations.materials?.length > 0) {
     const first = observations.materials[0];
     const note = `用户问了「${userText}」；材料命中《${first.material_title}》${first.chapter} · ${first.section}。`;
     const remembered = await callTool(
@@ -532,6 +606,14 @@ export async function runTurn(db, { unitId, userText, mode = 'text', onDelta, on
     },
     active_question: observations.activeQuestion ?? null,
     pending_plan_change: pendingPlanChange,
+    retrieval: observations.retrieval
+      ? {
+          coverage: observations.retrieval.coverage,
+          calibrated: observations.retrieval.calibrated,
+          warnings: observations.retrieval.warnings,
+          meta: observations.retrieval.meta,
+        }
+      : null,
     trace,
     memory: {
       unit: ctx.memory.unit,

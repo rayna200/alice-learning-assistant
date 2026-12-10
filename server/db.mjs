@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { migrateKb } from './kb/schema.mjs';
 
 const DEFAULT_DB = resolve('data/agent-skeleton.db');
 
@@ -118,61 +119,6 @@ CREATE TABLE IF NOT EXISTS plan_change_requests (
   status TEXT NOT NULL DEFAULT 'pending',
   created_at TEXT NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS materials (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  filename TEXT NOT NULL,
-  format TEXT NOT NULL,
-  size_bytes INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('ready','pending','failed')),
-  embedding_status TEXT NOT NULL DEFAULT 'pending',
-  text_chars INTEGER,
-  content_hash TEXT NOT NULL UNIQUE,
-  stored_path TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS chapters (
-  id TEXT PRIMARY KEY,
-  material_id TEXT NOT NULL REFERENCES materials(id),
-  title TEXT NOT NULL,
-  ordinal INTEGER NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sections (
-  id TEXT PRIMARY KEY,
-  chapter_id TEXT NOT NULL REFERENCES chapters(id),
-  title TEXT NOT NULL,
-  ordinal INTEGER NOT NULL,
-  page_start INTEGER,
-  page_end INTEGER,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS chunks (
-  id TEXT PRIMARY KEY,
-  section_id TEXT NOT NULL REFERENCES sections(id),
-  material_id TEXT NOT NULL REFERENCES materials(id),
-  chapter_title TEXT NOT NULL,
-  section_title TEXT NOT NULL,
-  page INTEGER,
-  ordinal INTEGER NOT NULL,
-  text TEXT NOT NULL,
-  token_count INTEGER NOT NULL,
-  content_hash TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS chunk_embeddings (
-  chunk_id TEXT PRIMARY KEY REFERENCES chunks(id),
-  model TEXT NOT NULL,
-  dim INTEGER NOT NULL,
-  vector BLOB NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS quiz_sessions (
   id TEXT PRIMARY KEY,
   unit_id TEXT NOT NULL REFERENCES learning_units(id),
@@ -211,10 +157,6 @@ CREATE TABLE IF NOT EXISTS quiz_attempts (
   created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_chapters_material ON chapters(material_id);
-CREATE INDEX IF NOT EXISTS idx_sections_chapter ON sections(chapter_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_material ON chunks(material_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_section ON chunks(section_id);
 CREATE INDEX IF NOT EXISTS idx_quiz_questions_session ON quiz_questions(session_id);
 CREATE INDEX IF NOT EXISTS idx_quiz_sessions_unit ON quiz_sessions(unit_id);
 `;
@@ -246,7 +188,11 @@ export function openDb(path = DEFAULT_DB) {
   mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  migrateKb(db);
   const turnColumns = db.prepare('PRAGMA table_info(turns)').all();
   if (!turnColumns.some((column) => column.name === 'intent')) {
     db.exec('ALTER TABLE turns ADD COLUMN intent TEXT');
@@ -254,10 +200,6 @@ export function openDb(path = DEFAULT_DB) {
   const unitColumns = db.prepare('PRAGMA table_info(learning_units)').all();
   if (!unitColumns.some((column) => column.name === 'active_question_json')) {
     db.exec('ALTER TABLE learning_units ADD COLUMN active_question_json TEXT');
-  }
-  const materialColumns = db.prepare('PRAGMA table_info(materials)').all();
-  if (!materialColumns.some((column) => column.name === 'embedding_status')) {
-    db.exec("ALTER TABLE materials ADD COLUMN embedding_status TEXT NOT NULL DEFAULT 'pending'");
   }
   db.prepare(
     `UPDATE learning_units SET teaching_mode = 'explain'
@@ -269,7 +211,7 @@ export function openDb(path = DEFAULT_DB) {
 }
 
 export function freshDb(path = DEFAULT_DB) {
-  rmSync(path, { force: true });
+  for (const suffix of ['', '-wal', '-shm']) rmSync(`${path}${suffix}`, { force: true });
   return openDb(path);
 }
 
@@ -636,147 +578,22 @@ export function listPlanRequests(db, conversationId) {
     }));
 }
 
-export function findMaterialByHash(db, hash) {
-  return db.prepare('SELECT * FROM materials WHERE content_hash = ?').get(hash);
-}
-
-export function insertMaterial(db, {
-  id,
-  title,
-  filename,
-  format,
-  sizeBytes,
-  status,
-  textChars,
-  contentHash,
-  storedPath,
-}) {
-  db.prepare(
-    `INSERT INTO materials
-     (id, title, filename, format, size_bytes, status, text_chars, content_hash, stored_path, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, title, filename, format, sizeBytes, status, textChars, contentHash, storedPath, now());
-}
-
-export function listMaterials(db) {
-  return db.prepare(
-    `SELECT m.id, m.title, m.filename, m.format, m.size_bytes, m.status,
-            m.embedding_status, m.text_chars, m.stored_path, m.created_at,
-            (SELECT COUNT(*) FROM chunks c WHERE c.material_id = m.id) AS chunk_count
-     FROM materials m ORDER BY m.created_at DESC`,
-  ).all();
-}
-
-export function getMaterial(db, id) {
-  return db.prepare('SELECT * FROM materials WHERE id = ?').get(id);
-}
-
-export function updateMaterial(db, id, fields) {
-  const sets = [];
-  const values = [];
-  for (const key of ['title', 'status', 'embedding_status', 'text_chars']) {
-    if (fields[key] !== undefined) {
-      sets.push(`${key} = ?`);
-      values.push(fields[key]);
-    }
-  }
-  if (sets.length === 0) return getMaterial(db, id);
-  db.prepare(`UPDATE materials SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
-  return getMaterial(db, id);
-}
-
-export function deleteMaterialContent(db, materialId) {
-  db.prepare(
-    'DELETE FROM chunk_embeddings WHERE chunk_id IN (SELECT id FROM chunks WHERE material_id = ?)',
-  ).run(materialId);
-  db.prepare('DELETE FROM chunks WHERE material_id = ?').run(materialId);
-  db.prepare(
-    'DELETE FROM sections WHERE chapter_id IN (SELECT id FROM chapters WHERE material_id = ?)',
-  ).run(materialId);
-  db.prepare('DELETE FROM chapters WHERE material_id = ?').run(materialId);
-}
-
-export function insertChapter(db, { id, materialId, title, ordinal }) {
-  db.prepare(
-    'INSERT INTO chapters (id, material_id, title, ordinal, created_at) VALUES (?, ?, ?, ?, ?)',
-  ).run(id, materialId, title, ordinal, now());
-}
-
-export function insertSection(db, { id, chapterId, title, ordinal, pageStart, pageEnd }) {
-  db.prepare(
-    `INSERT INTO sections (id, chapter_id, title, ordinal, page_start, page_end, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, chapterId, title, ordinal, pageStart ?? null, pageEnd ?? null, now());
-}
-
-export function insertChunk(db, {
-  id,
-  sectionId,
-  materialId,
-  chapterTitle,
-  sectionTitle,
-  page,
-  ordinal,
-  text,
-  tokenCount,
-  contentHash,
-}) {
-  db.prepare(
-    `INSERT INTO chunks
-     (id, section_id, material_id, chapter_title, section_title, page, ordinal, text, token_count, content_hash, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    id,
-    sectionId,
-    materialId,
-    chapterTitle,
-    sectionTitle,
-    page ?? null,
-    ordinal,
-    text,
-    tokenCount,
-    contentHash,
-    now(),
-  );
-}
-
-export function insertChunkEmbedding(db, { chunkId, model, dim, vector }) {
-  const buffer = Buffer.isBuffer(vector)
-    ? vector
-    : Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength);
-  db.prepare(
-    `INSERT INTO chunk_embeddings (chunk_id, model, dim, vector, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(chunk_id) DO UPDATE SET model = excluded.model, dim = excluded.dim,
-       vector = excluded.vector, updated_at = excluded.updated_at`,
-  ).run(chunkId, model, dim, buffer, now());
-}
-
-export function listChunks(db, { materialId = null } = {}) {
-  const sql = `SELECT c.*, m.title AS material_title
-    FROM chunks c JOIN materials m ON m.id = c.material_id
-    ${materialId ? 'WHERE c.material_id = ?' : ''}
-    ORDER BY m.created_at DESC, c.ordinal ASC`;
-  const rows = materialId ? db.prepare(sql).all(materialId) : db.prepare(sql).all();
-  return rows;
-}
-
 export function getChunksByIds(db, ids) {
   if (!ids || ids.length === 0) return [];
   const placeholders = ids.map(() => '?').join(',');
   return db.prepare(
-    `SELECT c.*, m.title AS material_title
-     FROM chunks c JOIN materials m ON m.id = c.material_id
+    `SELECT c.id, c.id AS chunk_id, c.section_id, s.title AS section_title,
+            s.heading_path, ch.id AS chapter_id, ch.title AS chapter_title,
+            m.id AS material_id, m.title AS material_title,
+            c.page_start AS page, c.text, c.token_count, c.char_start, c.char_end,
+            dv.version_no AS document_version_no
+     FROM chunks c
+     JOIN sections s ON s.id = c.section_id
+     JOIN chapters ch ON ch.id = s.chapter_id
+     JOIN materials m ON m.id = ch.material_id
+     JOIN document_versions dv ON dv.id = c.document_version_id
      WHERE c.id IN (${placeholders})`,
   ).all(...ids);
-}
-
-export function listChunkEmbeddings(db, { materialId = null } = {}) {
-  const sql = `SELECT e.chunk_id, e.model, e.dim, e.vector
-    FROM chunk_embeddings e
-    JOIN chunks c ON c.id = e.chunk_id
-    ${materialId ? 'WHERE c.material_id = ?' : ''}`;
-  return materialId ? db.prepare(sql).all(materialId) : db.prepare(sql).all();
 }
 
 export function createQuizSession(db, {

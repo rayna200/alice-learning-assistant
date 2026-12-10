@@ -244,7 +244,8 @@ async function generateWithRepair(args) {
 
 export async function createGroundedQuizSession(db, { unit, nodeId, profile, materialId = null }) {
   const query = NODE_QUERIES[nodeId] ?? `${nodeId} 业务 产品 场景`;
-  const found = await searchMaterials({ db, query, nodeId, topK: 14 });
+  const retrieval = await searchMaterials({ db, query, nodeId, topK: 14 });
+  const found = retrieval?.hits ?? [];
   if (found.length === 0) {
     throw new Error('NO_MATERIAL: 知识库里没有可用于出题的材料，请先上传材料');
   }

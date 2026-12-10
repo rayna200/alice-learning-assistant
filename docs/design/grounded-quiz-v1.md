@@ -1,13 +1,14 @@
-# 真实知识库 + 5 题出题/评分设计 v1（DRAFT）
+# 真实知识库 + 5 题出题/评分设计 v1（Implemented）
 
-Status: **DRAFT — 待评审，不是实现契约**（2026-12-10）
+Status: **CURRENT — 已实现并通过验收；2026-12-10 合并 RAG v3**（不是待评审草案）
 Scope: 把 `search_materials` 接到真实上传材料；每次学习现场生成 5 道业务/产品视角题；评分落地；不动 agent harness（谁调用工具、怎么决策）。
 Related:
 - `docs/design/current-v3.md` — 锁定的语音/学习 UI 合同；本文件不修改它。
 - `docs/design/agent-runtime-spec-v1.md` — 当前 agent 实现。
-- `openspec/changes/add-knowledge-base-pipeline/` — 已有的知识库 proposal/spec。
-- `docs/handoff/2026-12-09-knowledge-base-handoff.md` — KB 现状与坑。
-- `docs/adr/0001-defer-external-supplement.md` — 外部补充链路延期的记录。
+- `docs/design/knowledge-ingestion-v3.md` / `knowledge-retrieval-v3.md` — RAG v3 入库与检索。
+- `openspec/changes/add-knowledge-base-pipeline/` — 知识库 proposal/spec。
+- `docs/review/2026-12-10-grounded-quiz-acceptance.md` — 验收记录。
+- `docs/adr/0001-defer-external-supplement.md` — 外部补充链路延期记录。
 
 > 本文件是设计稿。标 **Grill** 的地方需要用户确认；确认后再变成 OpenSpec change 和实现任务。
 
@@ -31,7 +32,7 @@ Related:
 |---|---|---|
 | Ollama | ✅ 0.40.21 已安装 | 可用 |
 | `bge-m3` | ✅ 已拉取（1.2GB） | hybrid 检索可用 |
-| `pdf-parse` | ✅ 2.4.5 已安装；Node 24/Windows 验证 | PDF 文本抽取可用 |
+| `pdfjs-dist` | ✅ 5.x 已安装；Node 24/Windows 验证 | PDF 文本层抽取可用（无 OCR） |
 | `DEEPSEEK_API_KEY` | ✅ 已写入并验证：`deepseek-flash` 返回合法 JSON | 评分可用 |
 | `qwen2.5:3b` 裁判 | ✅ 已安装（interim） | 可做 3b 验收；结果见验收记录 |
 | `JUDGE_BASE_URL / JUDGE_API_KEY / JUDGE_MODEL` | ✅ 已配置：`qwen3.8-max` @ qianwen compatible-mode | 正式验收已通过 |
@@ -39,15 +40,15 @@ Related:
 
 > DeepSeek key 请直接写入 `.env`，不要把 key 发到聊天里；没有 key 时评分返回 `SCORE_UNAVAILABLE`，不写 attempt。
 
-## 0.3 实现状态（2026-12-10）
+## 0.3 实现状态（2026-12-10，RAG v3 已合并）
 
 已接上真实链路：
 
-- 上传 → 解析（md/txt/HTML/PDF）→ 章节/chunk → bge-m3 embedding → hybrid 检索。
-- `search_materials` 已读 SQLite chunks；fixtures/web 兜底已移除；无材料时失败关闭。
+- 上传 → RAG v3 async ingest（md/txt/HTML/pptx/PDF 文本层）→ 章/节父子索引 → bge-m3 embedding → FTS5 bigram → dense+FTS RRF → 本地 BGE reranker → 校准 coverage。
+- `search_materials` 返回 RAG v3 结果 `{coverage, hits, sections, citations, warnings, meta}`；fixtures/web 兜底已移除；无材料/zero 时失败关闭。
 - 5 题生成（MiMo pro）+ 5 类型 + source_chunk_ids + answer_key/rubric + validator。
 - DeepSeek 独立评分 + band/missing_points/feedback + quiz_attempts；trace 不含 answer_key/internal。
-- Agent/UI：模式 → 答题 → 评分 → 下一题；低分补讲 + 计划提议；来源标签；答题中状态。
+- Agent/UI：模式 → 答题 → 评分 → 下一题；低分补讲 + 计划提议；来源标签；答题中状态；知识库折叠/管理；检索诊断面板。
 
 验收：**PASSED（Qwen3.8-max 裁判）**。10 题题型 9/10、理解 10/10；10 答案总体一致 9/10、模型 7/8、跳过 2/2；详见 `docs/review/2026-12-10-grounded-quiz-acceptance.md`。残余 2 条边界建议人工抽检（题型 1 题、评分 1 题）。
 
@@ -136,7 +137,7 @@ flowchart TD
 ### 4.1 文件与解析
 
 - 支持 `.pdf`、`.md`、`.txt`、`.html`、`.htm`；仍是一个文件 = 一章（chapter 1:1）。
-- **PDF**：使用 `pdf-parse@2.4.5`（依赖 `pdfjs-dist` + `@napi-rs/canvas`）。已在 Node 24 / Windows x64 用生成的中文/英文 PDF 验证 `getText()` 可取正文与页码；这是可行性验证，**尚未接入 pipeline**。
+- **PDF**：使用 `pdfjs-dist@5`（`server/kb/extract.mjs` 的 `pdfToMarkdown`），逐页抽取文本并去掉控制字符；已在 Node 24 / Windows x64 用中文/英文 PDF 验证。只做文本层；扫描件 → `PDF_NO_TEXT`，不做 OCR。
 - PDF 只做文本型；抽取文本长度低于阈值（如每页 < 50 字符）→ `failed: TEXT_PDF_REQUIRED`；不做 OCR。
 - md/txt：UTF-8 归一化；HTML 去标签；保留段落与标题层级。
 - 上传状态：`ready`（解析+chunk 成功）、`pending`（已存但未解析）、`failed`（明确错误码）。
@@ -469,7 +470,7 @@ API（内部/HTTP 均可，工具契约不变）：
 
 ## 12. 风险
 
-- **PDF 解析**：`pdf-parse` + `@napi-rs/canvas` 是新增原生依赖；已验证 Windows/Node 24，但要在 CI/其他机器复验。
+- **PDF 解析**：`pdfjs-dist` 是新增依赖；已验证 Windows/Node 24，但要在 CI/其他机器复验。
 - **出题质量**：LLM 可能生成“背定义/代码题”；必须有校验 + 裁判/人工抽检；不能只看 schema 通过。
 - **评分前置**：DeepSeek key 待写入 `.env`；没有 key 就没有验收。
 - **embedding 依赖**：Ollama/bge-m3 已在本机可用；Ollama 停机时退回词法，报告降级。
@@ -479,7 +480,7 @@ API（内部/HTTP 均可，工具契约不变）：
 
 ## 13. 实现顺序（批准后）
 
-1. KB schema + 解析（pdf-parse）+ 章节/chunk + bge-m3 embedding + hybrid 检索；`search_materials` 切真实数据；移除 fixtures/web 兜底。
+1. KB schema + 解析（RAG v3: pdfjs-dist）+ 章节/chunk + bge-m3 embedding + hybrid 检索；`search_materials` 切真实数据；移除 fixtures/web 兜底。
 2. 出题 session + 5 类型 prompt + validator + 存储 + 逐题 UI（来源标签）。
 3. DeepSeek 评分 adapter + 8s/无回退/SCORE_UNAVAILABLE + quiz_attempts。
 4. 10 题质量抽检 + 10 答案评分一致性；不达标先讨论。

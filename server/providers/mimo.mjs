@@ -165,11 +165,13 @@ function buildMimoMessages({ phase, mode, userText, observations, memory, plan, 
     status: item.status,
   }));
 
+  const coverage = observations.retrieval?.coverage ?? 'unknown';
   const system = [
     '你是爱丽丝，一位二次元风格的中文 AI 学习搭子。',
     '用中文回答，标准是“12 岁的表弟能听懂”：先给结论，再给一个例子或类比；不要堆砌术语。',
     '只能依据下面给出的材料/联网/记忆/计划来回答。',
     '如果材料为空、联网为空，就说“这份材料里没讲”，并给出下一步建议；不要编造材料内容。',
+    '如果覆盖是 partial，只回答材料已经覆盖的部分，并明确说其余部分材料里没有展开。',
     '如果用了联网结果，明确说“这是联网查到的”；如果是通用知识，明确说“这是通用知识，不是材料”。',
     '不要在正文里写 chunk id、URL 或引用列表；界面会单独显示来源。',
     '回答 2-6 句，不要写 Markdown 标题。',
@@ -180,6 +182,7 @@ function buildMimoMessages({ phase, mode, userText, observations, memory, plan, 
     `阶段: ${phase}`,
     `学习模式: ${mode ?? phase}`,
     `用户: ${userText}`,
+    `覆盖: ${coverage}`,
     `材料命中: ${JSON.stringify(materials)}`,
     `联网结果: ${JSON.stringify(web)}`,
     `记忆: ${memorySummary}`,

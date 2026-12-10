@@ -1,19 +1,6 @@
 import { WEB_RESULTS, QUIZ_FIXTURES, INTERVIEW_FIXTURES } from './fixtures.mjs';
-import { addPendingPlanChange, getPlanItems, getMemory, upsertMemory, listChunks, listChunkEmbeddings } from './db.mjs';
-import { embedQuery, cosineSimilarity } from './embeddings.mjs';
-
-const NODE_TERMS = {
-  'llm-basics': ['llm', 'token', '上下文窗口', '温度', '预测'],
-  prompting: ['提示词', 'prompt', '角色', '约束', '示例'],
-  'context-and-rag': ['rag', '检索', '上下文', '引用', 'chunk', 'embedding'],
-  'tool-use': ['工具', '调用', '参数', '返回', '出错'],
-  'agent-loop': ['agent', '循环', '计划', '行动', '观察', '修正'],
-  memory: ['记忆', '短期', '长期', '摘要', '薄弱点'],
-  planning: ['规划', '拆解', '步骤', '重试', '换路'],
-  'multi-agent': ['多agent', '分工', '交接', '协作'],
-  'eval-and-guardrails': ['评估', '护栏', '幻觉', '越权', '成本', '延迟'],
-  'business-and-product': ['业务', '产品', '客户', '场景', '价值'],
-};
+import { addPendingPlanChange, getPlanItems, getMemory, upsertMemory } from './db.mjs';
+import { searchKnowledge } from './kb/retrieval.mjs';
 
 function terms(text) {
   const cleaned = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -28,83 +15,16 @@ function terms(text) {
   return [...result];
 }
 
-function countOccurrences(text, term) {
-  if (!term) return 0;
-  let count = 0;
-  let index = text.indexOf(term);
-  while (index >= 0) {
-    count += 1;
-    index = text.indexOf(term, index + term.length);
-  }
-  return count;
-}
-
-function toFloat32(buffer) {
-  if (!buffer) return null;
-  return new Float32Array(buffer.buffer, buffer.byteOffset, buffer.byteLength / 4);
-}
-
-export async function searchMaterials({ db, query, nodeId = null, topK = 6 }) {
-  const chunks = listChunks(db);
-  if (chunks.length === 0) return [];
-
-  const queryTerms = terms(query);
-  const nodeTerms = nodeId ? NODE_TERMS[nodeId] ?? [] : [];
-  const lexicalScores = chunks.map((chunk) => {
-    const text = `${chunk.text} ${chunk.section_title} ${chunk.chapter_title}`.toLowerCase();
-    let score = 0;
-    for (const term of queryTerms) {
-      score += countOccurrences(text, term);
-      if (chunk.section_title.toLowerCase().includes(term)) score += 2;
-      if (chunk.chapter_title.toLowerCase().includes(term)) score += 1;
-    }
-    for (const term of nodeTerms) {
-      if (text.includes(term)) score += 2;
-    }
-    return score;
-  });
-  const maxLexical = Math.max(0, ...lexicalScores);
-
-  let queryVector = null;
-  try {
-    queryVector = await embedQuery(query);
-  } catch {
-    queryVector = null;
-  }
-  const embeddings = new Map(
-    listChunkEmbeddings(db).map((row) => [row.chunk_id, toFloat32(row.vector)]),
-  );
-
-  const scored = chunks.map((chunk, index) => {
-    const lexical = maxLexical > 0 ? lexicalScores[index] / maxLexical : 0;
-    const chunkVector = embeddings.get(chunk.id);
-    const vector = queryVector && chunkVector ? cosineSimilarity(queryVector, chunkVector) : 0;
-    const score = queryVector && chunkVector ? vector * 0.65 + lexical * 0.35 : lexical;
-    return { chunk, score, lexical, vector };
-  });
-
-  scored.sort((left, right) => right.score - left.score);
-  const top = scored[0];
-  const hasLexicalHit = maxLexical > 0;
-  const coverage =
-    !top || top.score < 0.15 || (!hasLexicalHit && top.vector < 0.35)
-      ? 'zero'
-      : top.score < 0.35
-        ? 'partial'
-        : 'full';
-  if (coverage === 'zero') return [];
-
-  return scored.slice(0, topK).map(({ chunk, score }) => ({
-    chunk_id: chunk.id,
-    material_id: chunk.material_id,
-    material_title: chunk.material_title,
-    chapter: chunk.chapter_title,
-    section: chunk.section_title,
-    page: chunk.page,
-    text: chunk.text,
-    score: Math.round(score * 1000) / 1000,
-    coverage,
-  }));
+export async function searchMaterials({
+  db,
+  query,
+  nodeId = null,
+  topK = 6,
+  provider = null,
+  config = null,
+  reranker = null,
+}) {
+  return searchKnowledge(db, { query, nodeId, topK, provider, config, reranker });
 }
 
 export function searchWeb({ query }) {

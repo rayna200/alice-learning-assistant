@@ -1,9 +1,9 @@
 # Agent Infrastructure Design v1（DRAFT）
 
-Date: 2026-12-09
+Date: 2026-12-09（2026-12-10 注：RAG v3、真实出题/评分已合并实现；本文仍描述未实现的目标架构）
 Status: **DRAFT — for review**（未锁定；确认后再进入 LOCKED）
 Scope: 数字人的"大脑"层：学习运行时、工具、存储、UI 事件。
-Related: `docs/design/current-v3.md`（语音/学习 UI 底座）、`docs/design/knowledge-base-v1.md`（待写）、`openspec/changes/add-continuous-voice-input/`。
+Related: `docs/design/current-v3.md`（语音/学习 UI 底座）、`docs/design/knowledge-retrieval-v3.md`（已实现）、`docs/design/grounded-quiz-v1.md`（已实现）、`openspec/changes/add-continuous-voice-input/`。
 
 > 本文档只讨论设计与契约，不包含实现代码、SQL DDL 或 TypeScript 签名。schema 在评审通过后再锁定。
 

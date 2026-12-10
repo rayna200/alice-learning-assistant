@@ -1,11 +1,13 @@
 # Agent Runtime Specification v1（Implemented）
 
-Status: **CURRENT — describes the implemented walking skeleton** (2026-12-09)
-Scope: 文本回合的 Agent 运行时、工具、存储、API、trace。
+Status: **CURRENT — describes the implemented walking skeleton** (updated 2026-12-10, RAG v3 merged)
+Scope: 文本回合的 Agent 运行时、工具、存储、API、trace、真实知识库检索。
 Related:
-- `docs/design/agent-infrastructure-v1.md` — 目标架构 DRAFT（包含尚未实现的工具循环、正式 RAG、语音层）
+- `docs/design/agent-infrastructure-v1.md` — 目标架构 DRAFT（包含尚未实现的工具循环、语音层）
+- `docs/design/grounded-quiz-v1.md` — 真实知识库 + 5 题出题/评分（已实现并通过验收）
+- `docs/design/knowledge-retrieval-v3.md` — RAG v3 检索、RRF、rerank、coverage、引用
+- `docs/design/knowledge-ingestion-v3.md` — RAG v3 入库、父子索引、版本、软删除
 - `docs/design/current-v3.md` — 语音/学习 UI 合同
-- `docs/handoff/2026-12-09-knowledge-base-handoff.md` — 知识库交接
 
 > 本文档只描述当前代码的真实行为。标为 **Mock** 或 **Not implemented** 的内容不是承诺；目标设计以 `agent-infrastructure-v1.md` 为准。
 
@@ -13,7 +15,7 @@ Related:
 
 一个**按模式分支的薄回合运行时**：加载会话上下文 → 关键词路由 → 执行该模式的固定工具链 → 生成回答 → 写消息/tool calls/events/trace → 返回 `TurnResult`。
 
-它目前**不是**通用 agent 循环：没有自由规划、没有通用多步工具循环、没有 ASR、没有真实 RAG；文本回合支持 **SSE 流式文本 + Breezeblue 流式 PCM TTS**。
+它目前**不是**通用 agent 循环：没有自由规划、没有通用多步工具循环、没有 ASR；文本回合支持 **SSE 流式文本 + Breezeblue 流式 PCM TTS**。知识检索已经是 **RAG v3**（SQLite + FTS5 + bge-m3 dense + 本地 BGE reranker + coverage/引用），不再读 fixtures。
 
 ## 1. 当前不变量（代码强制）
 
@@ -35,12 +37,14 @@ Related:
 | HTTP API | `server/index.mjs` | Fastify 路由、上传、会话/单元/回合入口 |
 | Runtime | `server/agent.mjs` | `runTurn`：加载上下文、路由、工具、compose、trace、持久化 |
 | Router / Templates | `server/mock-llm.mjs` | 关键词路由、preface、affect、mock compose |
-| Tools | `server/tools.mjs` | 检索/联网/记忆/计划/测验的实现（部分是 fixtures） |
+| Tools | `server/tools.mjs` | 检索/记忆/计划/测验的实现；检索走 RAG v3 |
 | LLM Adapter | `server/providers/mimo.mjs` | MiMo chat/completions；explain/chat 的真实生成 |
 | TTS Route | `server/index.mjs` | `POST /api/tts`（MP3 兼容）+ `POST /api/tts/stream`（PCM 流） |
 | Voice Playback | `client/src/avatar/AliceViewer.tsx` | 按句 PCM 调度、振幅口型、status、呼吸动画 |
-| Storage | `server/db.mjs` | SQLite schema、CRUD、memory/plan、materials |
-| Fixtures | `server/fixtures.mjs` | 假材料、假联网结果、假题目 |
+| Storage | `server/db.mjs` + `server/kb/schema.mjs` | Agent/quiz 表 + RAG v3 schema、CRUD |
+| Knowledge Base | `server/kb/*` | 抽取、结构、切块、embedding、FTS、RRF、rerank、coverage、引用 |
+| Quiz | `server/quiz.mjs` | 5 题生成、校验、DeepSeek 评分、attempt 持久化 |
+| Fixtures | `server/fixtures.mjs` | 旧 fixtures；真实检索不再使用（仅历史工具/测试） |
 | UI | `client/src/agent/AgentSidebar.tsx` | 数字人一侧的对话 dock（transcript/输入/模式状态）+ 侧栏模式选择、计划编辑/确认、记忆、trace、引用 |
 | Main Avatar | `client/src/avatar/AliceViewer.tsx` | 真实 Alice VRM；不参与 agent 决策 |
 
@@ -55,7 +59,7 @@ flowchart TD
     E --> F["UPDATE turns.intent<br/>teaching_mode only for learning phases"]
     F --> G["preface + preface event"]
     G --> H{"phase"}
-    H -->|explain| I["search_materials<br/>if empty → search_web"]
+    H -->|explain| I["search_materials<br/>RAG v3: dense + FTS + RRF + rerank"]
     H -->|check| J["search_materials top_k=4"]
     H -->|quiz| K["start_quiz"]
     H -->|review| L["recall memory"]
@@ -108,19 +112,21 @@ flowchart TD
 | `review` | `上次｜卡住｜记得｜忘｜复习` 或会话模式 `review` | `recall` / `start_quiz` / `score_answer` | mock | explain 模式下只召回摘要；review 模式进入复习循环 |
 | `plan` | `计划｜今天｜本周｜安排` | `get_plan` | mock | 读 `study_plan_items`；修改走 UI/确认流 |
 | `check` | `检查｜我说一遍｜复述` | `search_materials(top_k=4)` | mock | 提示用户自己复述；不替用户作答 |
-| `explain` | `什么是｜为什么｜怎么｜解释｜区别｜原理` | `search_materials`；无命中时 `search_web` | MiMo 或 mock | 材料优先；无材料走 fixture 联网 |
-| `chat` | 兜底 | 无 | MiMo 或 mock | 通用回应；不检索 |
+| `explain` | `什么是｜为什么｜怎么｜解释｜区别｜原理` 等知识类问句 | `search_materials`（RAG v3，node scope 优先，缺失时全库） | MiMo、Ollama chat 或 mock | 材料优先；coverage=full/partial 用引用，zero 明确说材料没讲；**不联网** |
+| `chat` | 兜底；问号且长度足够时也触发检索 | 无；`needsKnowledge` 时同 `explain` | MiMo、Ollama chat 或 mock | 材料命中时用抽取式材料回答 |
+
+**RAG v3 检索**：`search_materials` 返回 `{coverage, hits, sections, citations, warnings, meta}`；`coverage` 由校准阈值 + reranker 分数决定（full/partial/zero）。追问会继承上一轮问题（`buildRetrievalQuery`）。`zero` 时不返回 hits/citations，Agent 明确说“材料里没讲”。
 
 **Mock 评分**：`score_answer` 用题目的 `keywords` 做关键词命中，命中率 ≥ 0.6 算通过；分数、命中/遗漏关键词、expected 都写进结果和 trace。答错时额外调用 `search_materials` 补讲、`update_plan` 写 pending 计划变更、`remember` 写薄弱点。
 
-**Mock 行为**：`start_quiz`/`start_interview` 返回对应 fixture 数组的第 `index` 题；`search_web` 返回 `WEB_RESULTS` 的前两条，即使关键词没有命中。`search_materials` 在无关键词命中且给了 `node_id` 时，会返回该节点的 fixture chunks。
+**Mock 行为**：`start_quiz`/`start_interview` 仍是 fixture 数组（旧路径）；真实测验走 `server/quiz.mjs`。`search_web` 仍保留 fixture 实现，但 Agent 不再调用它（ADR-0001 延期外部补充）。
 
 ## 5. 工具契约（Implemented / Mock）
 
 | 工具 | 输入 | 输出 | 数据源 | 状态 |
 |---|---|---|---|---|
-| `search_materials` | `query`、`node_id?`、`top_k` | chunk 数组（含 `material_id/title/chapter/section/page/text/score`） | `server/fixtures.mjs` | **Mock**：不读上传文件、不读 SQLite |
-| `search_web` | `query`、`lang` | 2 条 fixture 结果 | `server/fixtures.mjs` | **Mock**：不联网 |
+| `search_materials` | `query`、`node_id?`、`top_k` | RAG v3 `{coverage, hits, sections, citations, warnings, meta}`；hit 含 `chunk_id/section_id/material_id/material_title/chapter/section/heading_path/text/score` | SQLite RAG v3（chunks + FTS5 + bge-m3 + reranker） | **已实现**：真实知识库；不再读 fixtures |
+| `search_web` | `query`、`lang` | 2 条 fixture 结果 | `server/fixtures.mjs` | **未接入**：ADR-0001 延期；Agent 不调用 |
 | `recall` | `scope` | `{summary, weak_points, scopes}` | SQLite `memory_summaries` | 已实现 |
 | `remember` | `note`、`scope`、`weak_points` | `{memory_id, scope, summary}` | SQLite `memory_summaries` | 已实现；写 unit + conversation |
 | `get_plan` | `range` | `study_plan_items[]` | SQLite | 已实现；当前只读 `today` |
@@ -203,9 +209,11 @@ MIMO_API_KEY=***
 | `memory_summaries` | scope(profile/conversation/unit)、scope_id、summary、weak_points_json | `remember` 写 unit+conversation |
 | `study_plan_items` | week_start、date、node_id、activity、target_minutes、status、source、confirmed | 计划项 |
 | `plan_change_requests` | unit_id、change_json、status | `update_plan` 写入 pending；confirm 后 applied 到 `study_plan_items`，reject 后保留审计 |
-| `materials` | id、title、filename、format、size_bytes、status、text_chars、content_hash、stored_path | 上传文件；尚未参与检索 |
+| `materials` | RAG v3：id、kind、collection_id、title、filename、format、status、role、trust_tier、content_hash、deleted_at 等 | 真实知识库材料；`role=artifact` 不参与检索；`deleted_at` 为软删除 |
+| `collections` / `artifacts` / `snapshots` / `document_versions` / `sections` / `chunks` / `chunk_embeddings` / `chunk_fts` / `calibrations` | RAG v3 父子索引、版本、FTS、向量、校准 | 由 `server/kb/schema.mjs` 创建；`openDb()` 执行 `migrateKb` 升级 |
+| `quiz_sessions` / `quiz_questions` / `quiz_attempts` | 5 题会话、公开/内部题目、DeepSeek 评分 attempt | 由 `server/db.mjs` 创建；source_chunk_ids 指向 RAG chunk |
 
-迁移：`CREATE TABLE IF NOT EXISTS`；`turns.intent` 通过 `PRAGMA table_info` 检查后 `ALTER TABLE ADD COLUMN`。
+迁移：Agent/quiz 表用 `CREATE TABLE IF NOT EXISTS`；`turns.intent`、`learning_units.active_question_json` 通过 `PRAGMA table_info` 检查后 `ALTER TABLE ADD COLUMN`；RAG v3 由 `migrateKb()` 升级到 schema v3（`materials.role/deleted_at`、collection、父子索引、FTS、校准）。
 
 ## 8. Public API（Implemented）
 
@@ -222,12 +230,20 @@ MIMO_API_KEY=***
 | POST | `/api/plan-change-requests/:id/reject` | — | 拒绝 agent 提议 |
 | POST | `/api/units/:id/turns` | `{text}` | `TurnResult` |
 | GET | `/api/conversations/:id/state` | — | conversation/units/turns/messages/memory/plan/plan_requests；messages 含正文、role、intent、citations |
-| GET | `/api/materials` | — | 材料列表 |
-| POST | `/api/materials` | multipart `files` | 材料列表 + errors；PDF 为 pending |
+| GET | `/api/materials` | — | active 材料列表（含 collection / ingest 状态；`role=artifact` 也返回，UI 过滤） |
+| POST | `/api/materials` | multipart `files` + `?collection=&source_folder=` | 202 + per-file status + `ingest_run_id`；异步 worker 解析/切块/embedding |
+| GET | `/api/library/tree` | — | collection → documents |
+| GET | `/api/materials/:id/tree` | — | material → chapter → section（含 chunk_count） |
+| POST | `/api/materials/:id/reingest` | — | 202 + 新 ingest run；失败/重建索引用 |
+| PATCH | `/api/materials/:id` | `{role}` | course / reference / artifact |
+| DELETE | `/api/materials/:id` | — | 软删除（`deleted_at`） |
+| POST | `/api/materials/:id/restore` | — | 恢复软删除 |
+| GET | `/api/ingest-runs/:id` | — | run 状态 + events |
+| POST | `/api/retrieval/preview` | `{query, node_id?, top_k?}` | RAG v3 诊断：coverage/hits/sections/citations/meta |
 | POST | `/api/tts` | `{text}` | `audio/mpeg`；Breezeblue 非流式兼容路径 |
 | POST | `/api/tts/stream` | `{text}` | `audio/pcm` 流；Breezeblue 流式 TTS |
 | POST | `/api/units/:id/turns/stream` | `{text}` | SSE：`start` / `delta` / `done` / `error` |
-| GET | `/api/health` | — | `{ok,db,at}` |
+| GET | `/api/health` | — | `{ok,db,kb:'v3',embedding,calibrated,thresholds,rerank,retrieval,at}` |
 | GET | `/agent` | — | 调试台 HTML |
 
 错误：
@@ -308,9 +324,9 @@ MIMO_API_KEY=***
 
 - 仅绑定 `127.0.0.1`；无鉴权，任何本机进程都能调用。
 - `.env` 存 MiMo/Breeze key；`.env` 已 gitignore；不要提交。
-- 上传限制：单文件 30MB、一次最多 40 个；只允许 `.pdf/.md/.txt/.html/.htm`。
-- 上传文件存 `data/materials/`；内容哈希去重。
-- 没有 PDF 解析、OCR、文件内容执行。
+- 上传限制：单文件 100MB、一次最多 40 个；允许 `.pdf/.md/.txt/.html/.htm/.pptx`。
+- 上传文件存 `data/artifacts/<hash前两位>/<hash>.<ext>`；内容哈希去重；`artifacts.path` 是绝对路径（迁移 worktree 时需要改写）。
+- PDF 只做文本层（`pdfjs-dist`）；无 OCR、无扫描件、无文件内容执行。
 - 当前不面向生产/多用户。
 
 ## 11. 已实现 / Mock / 未实现
@@ -330,32 +346,32 @@ MIMO_API_KEY=***
 | 流式文本（SSE）/ 流式 TTS（PCM） | ✅ 已实现；按句缓冲、单并发预取、连续调度 |
 | 对话 dock 收起 / 放大 / 隐藏 | ✅ 已实现 |
 | 引用持久化 / 空状态 | ✅ 已实现；每条 assistant message 保存 citations |
-| 真实知识库检索 | ❌ Mock fixtures |
-| 真实联网 | ❌ Mock fixtures |
-| 测验/面试评分 | ⚠️ 启发式关键词评分（无 LLM 评分、无 mastery 更新） |
+| 真实知识库检索 | ✅ RAG v3：SQLite + FTS5 + bge-m3 + reranker + coverage/引用 |
+| 真实联网 | ❌ 已延期（ADR-0001）；Agent 不调用 `search_web`，不静默兜底 |
+| 测验/面试评分 | ✅ 真实测验走 5 题生成 + DeepSeek 独立评分；旧 fixture 评分仍保留为兼容路径；无自动 mastery 更新 |
 | 通用工具循环 / 预算强制 | ❌ 固定分支，无通用循环 |
 | 流式输出 / ASR | ❌ ASR 未接；文本/语音输出已流式 |
 | 语音输入 | ❌ 点击说话仍是占位 |
 | 对话刷新恢复 / 跨会话切换 | ✅ 同会话刷新恢复（localStorage + `state.messages`）；无本地会话时回退最近一条有消息的对话；❌ 显式会话切换 |
 | 鉴权 / Origin / token | ❌ |
 | 成本记录/预算执行 | ❌ tokens/cost 为 0 |
-| 评测 harness | ❌ |
+| 评测 harness | ✅ 检索 holdout/校准；出题质量与评分一致性脚本（需 judge key） |
 
 ## 12. 已知行为细节（容易误判）
 
 1. **不是通用 agent 循环**：`budget.max_steps=3` 是报告常量；quiz/interview/review 是有界状态机（出题 → 评分 → 补讲/下一题），但仍是固定分支，不是自由规划。
-2. **`explain` 的联网兜底**：只有 `search_materials` 返回空时才调 `search_web`；fixture `search_web` 即使无关键词命中也会返回前两条。
-3. **`search_materials` 的节点回退**：无关键词命中且给了 `node_id` 时，返回该节点 fixture chunks，可能让"没命中"看起来像命中。
+2. **`explain` 的检索范围**：知识类问句走 `search_materials`（RAG v3）；`node_id` 有映射时 scope 到该节点，否则全库并在 warnings 里标 `MAPPING_ABSENT`。没有命中时明确说“材料里没讲”，**不再联网**。
+3. **coverage 决定回答**：`full` 用引用正常回答；`partial` 只回答材料覆盖的部分并说明缺口；`zero` 不返回 hits/citations。追问会继承上一轮问题。
 4. **计划变更需要确认**：quiz/interview/review 答错时 `update_plan` 写 pending；`POST /api/plan-change-requests/:id/confirm` 才写 `study_plan_items`；`plan` phase 仍只读。
 5. **`command` 的实际副作用**：`skip` 清空当前题，测验/面试/复习模式下会直接出下一题；`repeat` 重念当前题；`stop` 清空当前题。停止 TTS 仍由前端 command 文案触发，不是 runtime 控制音频。
 6. **模式决定默认行为**：会话模式为 quiz/interview/review 时，除 command/plan 外的输入按当前题答案处理；有 active question 时优先评分。explain 模式下 `review` 关键词仍只做记忆召回，不进入复习循环。
-7. **评分是启发式**：`score_answer` 用 fixture 的 keywords 命中率，阈值 0.6；不是 LLM 评分，也没有 mastery 更新。
+7. **评分是独立的**：真实测验由 `server/quiz.mjs` 调用 DeepSeek Flash 评分，8s 预算、失败 `SCORE_UNAVAILABLE`、不写 attempt；旧 `score_answer` 关键词评分只服务 fixture 兼容路径。
 8. **MiMo `affect` 未被使用**：`runTurn` 用 `affectFor(phase)`；`mimoCompose` 返回的 affect 被忽略。
-9. **MiMo 不可用静默降级**：`LLM_MODE=mimo` 但没有 key 时 `mimoEnabled()` 为 false，直接走 mock，没有 warning。
+9. **LLM 降级**：`LLM_MODE=mimo` 且 key 存在时先试 MiMo；失败回退 mock 并写 `MIMO_FALLBACK`。`OLLAMA_CHAT_MODEL` 非空时作为第二个 provider。
 10. **messages 随 state 返回**：`GET /api/conversations/:id/state` 返回消息正文（含 role、intent、citations），AgentSidebar 启动时优先从 localStorage 恢复 conversation/unit，刷新后继续同一会话并回放完整 transcript。
 11. **启动逻辑**：`AgentSidebar` 先尝试恢复 localStorage 里的 conversation/unit；失败或不存在时，从 `GET /api/conversations` 取最近一条 `message_count > 0` 的对话恢复；都没有才新建 conversation/unit。
 12. **MiMo 对话上下文**：`getUnitContext` 读取最近 6 轮 turn，`runTurn` 把它们作为 `history` 传给 MiMo，拼在系统提示与当前用户消息之间；mock compose 不消费 history。
-13. **上传文件不参与检索**：`materials` 表只记录文件；`search_materials` 仍读 fixtures。
+13. **上传文件参与检索**：上传后进入异步 ingest worker（extract → structure → chunk → embed → index）；`ready` 后才可检索。`role=artifact` 不参与检索，`deleted_at` 为软删除。
 
 ## 13. 验证方式
 
@@ -386,7 +402,9 @@ node --env-file-if-exists=.env scripts/check-mimo.mjs
 
 - **保持 `TurnResult` 向后兼容**：新增字段可选；不要改已有字段含义。
 - **新增 mode**：必须同时更新 `route`、`compose`、`turns.intent`/`teaching_mode` 规则、UI 文案映射、smoke。
-- **替换 fixtures**：`search_materials` 的输出形状保持 `material_id/material_title/chapter/section/page/text`；真实实现要保留 coverage/stale 语义。
+- **替换检索**：`search_materials` 的输出形状保持 `coverage/hits/sections/citations/meta`；hit 保留 `chunk_id/material_id/material_title/chapter/section/heading_path/text`。不要绕过 RAG v3 直接读 chunks。
+- **加新格式**：先在 `server/kb/extract.mjs` 增加抽取器并补 `formats.test.mjs`；入库走异步 worker，不要在主线程阻塞。
+- **改阈值/rerank**：用 `scripts/calibrate-retrieval.mjs` 生成 calibration；不要手改 `calibrations` 表。
 - **接真实 quiz**：`start_quiz` 只返回 public question；评分走独立 `score_answer`；mastery 仍由用户确认。
 - **接语音层**：语音层只消费 `TurnResult`（`preface/affect/display_text/speech`），不要 import agent 内部状态。
 - **加鉴权/远程**：必须同时加 Origin/token/CORS；当前 localhost-only 是临时状态。
@@ -395,6 +413,7 @@ node --env-file-if-exists=.env scripts/check-mimo.mjs
 ## 15. 非目标
 
 - 通用 agent 框架、多 Agent、任意代码执行。
-- 真实 PDF/RAG（属于 `add-knowledge-base-pipeline`）。
-- 语音 ASR/TTS（属于后续语音层）。
+- 外部联网补充（ADR-0001 延期；当前只做材料优先，不静默兜底）。
+- OCR / 扫描 PDF / 图表结构化（RAG v3 只做文本层）。
+- 语音 ASR；TTS 已实现。
 - 生产部署、多用户、远程访问。

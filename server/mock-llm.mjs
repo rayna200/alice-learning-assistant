@@ -1,14 +1,32 @@
 const PHASES = ['explain', 'check', 'quiz', 'review', 'plan', 'chat'];
+const KNOWLEDGE_RE = /什么是|是什么|为什么|如何|怎么|解释|区别|原理|流程|介绍|讲讲|说说|含义|作用|优缺点|对比|选型|方案|方法|步骤|指什么/;
 
 export function route(userText) {
   const text = userText.trim();
-  if (/跳过|换一题|下一题|重复|再说一遍|停止|别说了/.test(text)) return { phase: 'command', reason: 'keyword:command' };
-  if (/考考我|测验|出题|做题/.test(text)) return { phase: 'quiz', reason: 'keyword:quiz' };
-  if (/计划|今天|本周|安排/.test(text)) return { phase: 'plan', reason: 'keyword:plan' };
-  if (/上次|卡住|记得|忘|复习/.test(text)) return { phase: 'review', reason: 'keyword:review' };
-  if (/检查|我说一遍|复述/.test(text)) return { phase: 'check', reason: 'keyword:check' };
-  if (/什么是|为什么|怎么|解释|区别|原理/.test(text)) return { phase: 'explain', reason: 'keyword:explain' };
-  return { phase: 'chat', reason: 'fallback:chat' };
+  if (/跳过|换一题|下一题|重复|再说一遍|停止|别说了/.test(text)) {
+    return { phase: 'command', reason: 'keyword:command', needsKnowledge: false };
+  }
+  if (/考考我|测验|出题|做题/.test(text)) {
+    return { phase: 'quiz', reason: 'keyword:quiz', needsKnowledge: false };
+  }
+  if (/计划|今天|本周|安排/.test(text)) {
+    return { phase: 'plan', reason: 'keyword:plan', needsKnowledge: false };
+  }
+  if (/上次|卡住|记得|忘|复习/.test(text)) {
+    return { phase: 'review', reason: 'keyword:review', needsKnowledge: false };
+  }
+  if (/检查|我说一遍|复述/.test(text)) {
+    return { phase: 'check', reason: 'keyword:check', needsKnowledge: true };
+  }
+  if (KNOWLEDGE_RE.test(text)) {
+    return { phase: 'explain', reason: 'keyword:explain', needsKnowledge: true };
+  }
+  const compact = text.replace(/\s+/gu, '');
+  return {
+    phase: 'chat',
+    reason: 'fallback:chat',
+    needsKnowledge: /[?？]/u.test(text) && compact.length >= 6,
+  };
 }
 
 export function preface(phase, userText, options = {}) {
@@ -163,6 +181,79 @@ function composeScore(mode, observations) {
   };
 }
 
+function shortenSentence(sentence, max = 220) {
+  if (sentence.length <= max) return sentence;
+  const cut = sentence.slice(0, max);
+  const boundary = Math.max(
+    ...['。', '！', '？', '；', '.', '!', '?', ';'].map((marker) => cut.lastIndexOf(marker)),
+  );
+  return boundary >= 80 ? cut.slice(0, boundary + 1) : `${cut}…`;
+}
+
+function splitSentences(text) {
+  return String(text ?? '')
+    .replace(/\r/gu, '')
+    .replace(/\n+/gu, ' ')
+    .split(/(?<=[。！？；!?;])\s*/u)
+    .map((sentence) => sentence.replace(/^[\s>*#\-+]+/u, '').trim())
+    .filter(
+      (sentence) =>
+        sentence.length >= 18 &&
+        !/(?:flowchart|S\d+\[|-->|----------)/u.test(sentence),
+    );
+}
+
+function sentenceScore(sentence, query) {
+  const compact = sentence.replace(/\s+/gu, '');
+  const queryText = String(query ?? '').toLowerCase();
+  const terms = [...new Set(queryText.replace(/[^\p{L}\p{N}]+/gu, ' ').split(/\s+/u).filter(Boolean))];
+  const overlap = terms.filter((term) => sentence.toLowerCase().includes(term)).length;
+  const noise = (sentence.match(/[|{}[\]<>+]/gu) ?? []).length / Math.max(compact.length, 1);
+  return overlap * 3 + Math.min(compact.length, 220) / 220 - noise * 8;
+}
+
+function bestSentence(hit, query) {
+  const sentences = splitSentences(hit.text);
+  if (sentences.length === 0) return '';
+  return shortenSentence(
+    sentences
+      .map((sentence) => ({ sentence, score: sentenceScore(sentence, query) }))
+      .sort((a, b) => b.score - a.score)[0].sentence,
+  );
+}
+
+function composeFromMaterials(materialHits, coverage, query) {
+  const picked = [];
+  const seenSections = new Set();
+  const seenSentences = new Set();
+  const candidates = [...materialHits].sort(
+    (a, b) => (b.rerank_score ?? b.dense_score ?? -1) - (a.rerank_score ?? a.dense_score ?? -1),
+  );
+  for (const hit of candidates) {
+    const sectionKey = hit.section_id ?? hit.heading_path;
+    if (!hit.text || seenSections.has(sectionKey)) continue;
+    const sentence = bestSentence(hit, query);
+    if (!sentence || seenSentences.has(sentence)) continue;
+    seenSections.add(sectionKey);
+    seenSentences.add(sentence);
+    picked.push({ hit, sentence });
+    if (picked.length === 2) break;
+  }
+  if (picked.length === 0) return null;
+  const partial = coverage === 'partial';
+  const lead = partial ? '这份材料只覆盖了一部分：' : '材料里主要讲到：';
+  const body = picked.map(({ sentence }) => sentence).join('\n\n');
+  const gap = partial ? '\n\n其余部分材料里没有展开。' : '';
+  return {
+    answer: `${lead}${body}${gap}`,
+    speech: partial
+      ? '材料只覆盖了一部分，我先讲已经覆盖的内容。'
+      : '我先按你材料里的说法讲，再把来源列出来。',
+    citations: [],
+    source_hits: picked.map(({ hit }) => hit),
+  };
+}
+
 export function compose({ phase, userText, observations, memory, plan, citations }) {
   if (phase === 'command') {
     const action =
@@ -244,7 +335,12 @@ export function compose({ phase, userText, observations, memory, plan, citations
     };
   }
 
+  const materialHits = observations.materials ?? [];
+  const coverage = observations.coverage ?? observations.retrieval?.coverage ?? 'full';
+
   if (phase === 'chat') {
+    const fromMaterials = composeFromMaterials(materialHits, coverage, userText);
+    if (fromMaterials) return fromMaterials;
     const answer =
       '我在。你可以直接问“什么是 RAG”“考考我”，或者说“看看今天的计划”。我会先查你的材料，材料没讲再告诉你。';
     return {
@@ -254,35 +350,8 @@ export function compose({ phase, userText, observations, memory, plan, citations
     };
   }
 
-  const materialHits = observations.materials ?? [];
-  if (materialHits.length > 0) {
-    const first = materialHits[0];
-    const answer = `用人话说：${first.text}\n\n这条来自《${first.material_title}》${first.chapter} · ${first.section}。`;
-    return {
-      answer,
-      speech: `用人话说：${first.text}`,
-      citations: citationsForMaterials(materialHits),
-    };
-  }
-
-  const webHits = observations.web ?? [];
-  if (webHits.length > 0) {
-    const first = webHits[0];
-    const answer = `材料里没讲这块，我先按联网结果给你一个简短回答：${first.snippet}\n\n来源：${first.title}（${first.url}）。`;
-    return {
-      answer,
-      speech: `材料里没讲这块，我先按联网结果给你一个简短回答：${first.snippet}`,
-      citations: [
-        {
-          kind: 'web',
-          title: first.title,
-          url: first.url,
-          source_tier: first.source_tier,
-          fetched_at: first.fetched_at,
-        },
-      ],
-    };
-  }
+  const fromMaterials = composeFromMaterials(materialHits, coverage, userText);
+  if (fromMaterials) return fromMaterials;
 
   const answer = '这份材料里没讲这个点，我也不想编。你可以换一个问题，或把相关材料补进知识库。';
   return {
