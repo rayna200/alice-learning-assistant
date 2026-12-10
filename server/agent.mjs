@@ -3,27 +3,60 @@ import {
   addEvent,
   addMessage,
   addToolCall,
+  clearActiveQuestion,
   createTurn,
   finishTurn,
+  getActiveQuestion,
+  getQuizSession,
   getUnitContext,
+  normalizeMode,
+  setActiveQuestion,
 } from './db.mjs';
 import { compose as composeMock, affectFor, preface, route } from './mock-llm.mjs';
-import { mimoEnabled, mimoCompose } from './providers/mimo.mjs';
+import { mimoEnabled, mimoCompose, mimoComposeStream } from './providers/mimo.mjs';
 import {
   getPlan,
   recall,
   remember,
   searchMaterials,
-  searchWeb,
-  startQuiz,
   updatePlan,
 } from './tools.mjs';
+import {
+  advanceQuizSession,
+  createGroundedQuizSession,
+  currentQuestion,
+  getExistingQuizSession,
+  scoreQuizQuestion,
+  skipQuizQuestion,
+} from './quiz.mjs';
 
 function eventPayload(trace) {
   return {
     steps: trace.steps.length,
     elapsed_ms: trace.elapsed_ms,
     phase: trace.phase,
+  };
+}
+
+function localTomorrow() {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function toActiveQuestion(question, sessionId, mode) {
+  return {
+    session_id: sessionId,
+    question_id: question.id,
+    mode,
+    index: (question.public.index ?? 1) - 1,
+    total: question.public.total ?? 5,
+    question: question.public.question,
+    type: question.public.type,
+    source_label: question.public.source_label,
   };
 }
 
@@ -46,25 +79,85 @@ async function composeAnswer(args) {
   return result;
 }
 
-export async function runTurn(db, { unitId, userText, mode = 'text' }) {
+function chunkText(text, size = 18) {
+  const chunks = [];
+  for (let index = 0; index < text.length; index += size) chunks.push(text.slice(index, index + size));
+  return chunks;
+}
+
+async function composeAnswerStream(args, onDelta) {
+  let emitted = false;
+  const emit = (delta) => {
+    emitted = true;
+    onDelta(delta);
+  };
+
+  if (mimoEnabled() && (args.phase === 'explain' || args.phase === 'chat')) {
+    try {
+      return await mimoComposeStream({ ...args, onDelta: emit });
+    } catch (error) {
+      if (emitted) throw error;
+      const fallback = composeMock(args);
+      for (const chunk of chunkText(fallback.answer)) {
+        emit(chunk);
+        await new Promise((resolve) => setTimeout(resolve, 12));
+      }
+      fallback.warnings = [...(fallback.warnings ?? []), 'MIMO_FALLBACK'];
+      fallback.llm = {
+        mode: 'mock',
+        reason: error instanceof Error ? error.message : String(error),
+      };
+      return fallback;
+    }
+  }
+
+  const result = composeMock(args);
+  for (const chunk of chunkText(result.answer)) {
+    emit(chunk);
+    await new Promise((resolve) => setTimeout(resolve, 12));
+  }
+  result.llm = { mode: 'mock' };
+  return result;
+}
+
+export async function runTurn(db, { unitId, userText, mode = 'text', onDelta, onEvent }) {
   const started = performance.now();
   const ctx = getUnitContext(db, unitId);
   const { unit, conversation } = ctx;
+  const sessionMode = normalizeMode(unit.teaching_mode);
+  const activeQuestion = getActiveQuestion(db, unit.id);
 
   const turnId = createTurn(db, { unitId, mode });
   addMessage(db, { turnId, role: 'user', text: userText });
-  addEvent(db, { turnId, type: 'turn_start', payload: { userText, mode } });
+  addEvent(db, { turnId, type: 'turn_start', payload: { userText, mode, sessionMode } });
 
   const routed = route(userText);
-  const phase = routed.phase;
-  db.prepare('UPDATE turns SET intent = ? WHERE id = ?').run(phase, turnId);
-  if (['explain', 'check', 'quiz', 'review', 'plan'].includes(phase)) {
-    db.prepare('UPDATE learning_units SET teaching_mode = ? WHERE id = ?').run(phase, unit.id);
+  let phase = routed.phase;
+  if (activeQuestion && routed.phase !== 'command' && routed.phase !== 'plan') {
+    phase = activeQuestion.mode ?? 'quiz';
+  } else if (
+    ['quiz', 'interview', 'review'].includes(sessionMode) &&
+    routed.phase !== 'command' &&
+    routed.phase !== 'plan'
+  ) {
+    phase = sessionMode;
   }
-  addEvent(db, { turnId, type: 'route', payload: routed });
+  db.prepare('UPDATE turns SET intent = ? WHERE id = ?').run(phase, turnId);
+  addEvent(db, { turnId, type: 'route', payload: { ...routed, phase, sessionMode } });
 
-  const pre = preface(phase, userText);
+  const pre = preface(phase, userText, {
+    scoring: Boolean(activeQuestion),
+    mode: sessionMode,
+  });
   addEvent(db, { turnId, type: 'preface', payload: { text: pre } });
+  onEvent?.({
+    type: 'start',
+    turn_id: turnId,
+    phase,
+    preface: pre,
+    affect: affectFor(phase),
+    mode: sessionMode,
+  });
 
   const trace = {
     phase,
@@ -77,23 +170,24 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
   const observations = {};
   let stepNo = 0;
 
-  function callTool(name, args, fn) {
+  async function callTool(name, args, fn, options = {}) {
     stepNo += 1;
     const toolStart = performance.now();
     try {
-      const result = fn();
+      const result = await fn();
+      const recorded = options.traceResult ? options.traceResult(result) : result;
       const latency = Math.round(performance.now() - toolStart);
       addToolCall(db, {
         turnId,
         stepNo,
         tool: name,
         args,
-        result,
+        result: recorded,
         status: 'ok',
         latencyMs: latency,
       });
       addEvent(db, { turnId, type: 'tool_call', payload: { tool: name, args, status: 'ok', latency_ms: latency } });
-      trace.steps.push({ step: stepNo, tool: name, args, status: 'ok', latency_ms: latency, result });
+      trace.steps.push({ step: stepNo, tool: name, args, status: 'ok', latency_ms: latency, result: recorded });
       trace.events.push({ type: 'tool_call', tool: name, status: 'ok', latency_ms: latency });
       return result;
     } catch (error) {
@@ -117,45 +211,211 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
   }
 
   if (phase === 'plan') {
-    observations.plan = callTool('get_plan', { range: 'today' }, () => getPlan({ db, range: 'today' }));
+    observations.plan = await callTool('get_plan', { range: 'today' }, () => getPlan({ db, range: 'today' }));
     if (observations.plan) observations.plan = { items: observations.plan };
+  } else if (phase === 'command') {
+    const action = /停止|别说了/.test(userText)
+      ? 'stop'
+      : /重复|再说一遍/.test(userText)
+        ? 'repeat'
+        : 'skip';
+    observations.command = { action, activeQuestion };
+    if (action === 'repeat') {
+      observations.activeQuestion = activeQuestion;
+    } else if (action === 'stop') {
+      if (activeQuestion) clearActiveQuestion(db, unitId);
+      observations.activeQuestion = null;
+    } else if (action === 'skip') {
+      if (activeQuestion?.session_id && activeQuestion?.question_id) {
+        const skipped = await callTool(
+          'score_answer',
+          { question_id: activeQuestion.question_id, answer: '跳过' },
+          () => skipQuizQuestion(db, { questionId: activeQuestion.question_id }),
+          {
+            traceResult: (result) => ({
+              question_id: result.question.id,
+              band: result.attempt.band,
+              score: result.attempt.score,
+              missing_points: result.attempt.missing_points,
+            }),
+          },
+        );
+        if (skipped) {
+          clearActiveQuestion(db, unitId);
+          const session = getQuizSession(db, activeQuestion.session_id);
+          const nextIndex = (session?.current_index ?? activeQuestion.index) + 1;
+          const updated = advanceQuizSession(db, activeQuestion.session_id, nextIndex);
+          const next = currentQuestion(updated);
+          if (next) {
+            const active = toActiveQuestion(next, activeQuestion.session_id, sessionMode);
+            setActiveQuestion(db, unitId, active);
+            observations.quizNext = next.public;
+            observations.quizPublic = next.public;
+            observations.question = { ...next.public, mode: sessionMode };
+            observations.activeQuestion = active;
+          } else {
+            observations.quizComplete = true;
+            observations.activeQuestion = null;
+          }
+        } else {
+          observations.activeQuestion = activeQuestion;
+        }
+      } else {
+        if (activeQuestion) clearActiveQuestion(db, unitId);
+        observations.activeQuestion = null;
+      }
+    }
+  } else if (
+    ['quiz', 'interview', 'review'].includes(phase) &&
+    !(sessionMode === 'explain' && phase === 'review' && !activeQuestion)
+  ) {
+    if (sessionMode === 'explain') {
+      observations.quizError = '请先在右侧切到「测验」模式，我再按你的材料出 5 道题。';
+    } else if (activeQuestion?.session_id && activeQuestion?.question_id) {
+      const scored = await callTool(
+        'score_answer',
+        { question_id: activeQuestion.question_id, answer: userText },
+        () => scoreQuizQuestion(db, { questionId: activeQuestion.question_id, answer: userText }),
+        {
+          traceResult: (result) => ({
+            question_id: result.question.id,
+            band: result.attempt.band,
+            score: result.attempt.score,
+            missing_points: result.attempt.missing_points,
+          }),
+        },
+      );
+      if (!scored) {
+        observations.quizError = '评分暂不可用（DeepSeek/网络），这题保留，稍后可以重答。';
+        observations.activeQuestion = activeQuestion;
+      } else {
+        clearActiveQuestion(db, unitId);
+        observations.quizAttempt = scored.attempt;
+        observations.quizPublic = scored.question.public;
+        observations.activeQuestion = null;
+        observations.quizSourceChunks = scored.source_chunks;
+
+        const session = getQuizSession(db, activeQuestion.session_id);
+        const nextIndex = (session?.current_index ?? activeQuestion.index) + 1;
+        const updated = advanceQuizSession(db, activeQuestion.session_id, nextIndex);
+        const next = currentQuestion(updated);
+        if (next) {
+          const active = toActiveQuestion(next, activeQuestion.session_id, sessionMode);
+          setActiveQuestion(db, unitId, active);
+          observations.quizNext = next.public;
+          observations.activeQuestion = active;
+        } else {
+          observations.quizComplete = true;
+        }
+
+        if (scored.attempt.band === 'half' || scored.attempt.band === 'off_topic') {
+          observations.quizMaterials = scored.source_chunks.map((chunk) => ({
+            material_id: chunk.material_id,
+            material_title: chunk.material_title,
+            chapter: chunk.chapter_title,
+            section: chunk.section_title,
+            page: chunk.page,
+            text: chunk.text,
+          }));
+          const weak = scored.attempt.missing_points.length
+            ? scored.attempt.missing_points
+            : [scored.question.public.question.slice(0, 16)];
+          const change = {
+            action: 'add',
+            date: localTomorrow(),
+            node_id: unit.node_id,
+            activity: `复习：${scored.question.public.type_label ?? '错题'}（${scored.attempt.score}/5）`,
+            target_minutes: 10,
+          };
+          const proposal = await callTool(
+            'update_plan',
+            { change },
+            () => updatePlan({ db, unit, change }),
+          );
+          observations.planChange = proposal ? { ...proposal, change } : null;
+
+          const note = `用户在「${scored.question.public.question}」上得分 ${scored.attempt.score}/5（${scored.attempt.band}）；缺：${weak.join('、')}。`;
+          const remembered = await callTool(
+            'remember',
+            { scope: 'unit', note, weak_points: weak },
+            () => remember({ db, unit, conversation, note, weakPoints: weak }),
+          );
+          if (remembered) {
+            ctx.memory.unit = { summary: note, weak_points: weak };
+          }
+        }
+      }
+    } else {
+      if (activeQuestion) clearActiveQuestion(db, unitId);
+      let session = getExistingQuizSession(db, unit.id);
+      if (!session) {
+        session = await callTool(
+          'generate_quiz',
+          { node_id: unit.node_id, count: 5 },
+          () =>
+            createGroundedQuizSession(db, {
+              unit,
+              nodeId: unit.node_id,
+              profile: ctx.profile,
+            }),
+          {
+            traceResult: (result) => ({
+              session_id: result.id,
+              question_count: result.question_count,
+              current_index: result.current_index,
+            }),
+          },
+        );
+      }
+      if (!session) {
+        observations.quizError =
+          '出题失败：知识库里没有可出题材料，或 MiMo 不可用。请先上传材料/检查 LLM_MODE。';
+      } else {
+        const question = currentQuestion(session);
+        if (question) {
+          const active = toActiveQuestion(question, session.id, sessionMode);
+          setActiveQuestion(db, unitId, active);
+          observations.quizPublic = question.public;
+          observations.activeQuestion = active;
+        } else {
+          observations.quizComplete = true;
+        }
+      }
+    }
   } else if (phase === 'review') {
-    observations.memory = callTool(
+    observations.memory = await callTool(
       'recall',
       { scope: 'unit' },
       () => recall({ db, unit, conversation, scope: 'unit' }),
     );
-  } else if (phase === 'quiz') {
-    observations.quiz = callTool('start_quiz', { node_id: unit.node_id }, () => startQuiz({ nodeId: unit.node_id }));
   } else if (phase === 'explain') {
-    observations.materials = callTool(
+    observations.materials = await callTool(
       'search_materials',
       { query: userText, node_id: unit.node_id, top_k: 6 },
-      () => searchMaterials({ query: userText, nodeId: unit.node_id, topK: 6 }),
+      () => searchMaterials({ db, query: userText, nodeId: unit.node_id, topK: 6 }),
     );
-    if (!observations.materials || observations.materials.length === 0) {
-      observations.web = callTool(
-        'search_web',
-        { query: userText, lang: 'zh' },
-        () => searchWeb({ query: userText }),
-      );
-    }
   } else if (phase === 'check') {
-    observations.materials = callTool(
+    observations.materials = await callTool(
       'search_materials',
       { query: userText, node_id: unit.node_id, top_k: 4 },
-      () => searchMaterials({ query: userText, nodeId: unit.node_id, topK: 4 }),
+      () => searchMaterials({ db, query: userText, nodeId: unit.node_id, topK: 4 }),
     );
   }
 
-  const composed = await composeAnswer({
+  const composeArgs = {
     phase,
+    mode: sessionMode,
     userText,
     observations,
+    activeQuestion: observations.activeQuestion ?? null,
     memory: { ...ctx.memory, recall: observations.memory ?? null },
     plan: ctx.plan,
+    history: ctx.recentTurns,
     citations: [],
-  });
+  };
+  const composed = onDelta
+    ? await composeAnswerStream(composeArgs, onDelta)
+    : await composeAnswer(composeArgs);
   trace.llm = composed.llm;
   addEvent(db, { turnId, type: 'llm_compose', payload: composed.llm ?? { mode: 'mock' } });
 
@@ -171,7 +431,7 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
   if (phase === 'explain' && observations.materials?.length > 0) {
     const first = observations.materials[0];
     const note = `用户问了「${userText}」；材料命中《${first.material_title}》${first.chapter} · ${first.section}。`;
-    const remembered = callTool(
+    const remembered = await callTool(
       'remember',
       { scope: 'unit', note },
       () => remember({ db, unit, conversation, note, weakPoints: ctx.profile.weak_points }),
@@ -186,9 +446,72 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
   addEvent(db, { turnId, type: 'turn_done', payload: eventPayload(trace) });
   finishTurn(db, turnId, turnId);
 
+  let agentAction = 'chat';
+  let agentScore = null;
+  let agentPassed = null;
+  let agentBand = null;
+  let agentRawScore = null;
+  let agentMaxScore = null;
+  let questionType = null;
+  let questionSource = null;
+
+  if (observations.quizError) {
+    agentAction = 'error';
+  } else if (observations.quizAttempt) {
+    agentBand = observations.quizAttempt.band;
+    agentRawScore = observations.quizAttempt.score;
+    agentMaxScore = 5;
+    agentScore = observations.quizAttempt.score / 5;
+    agentPassed = observations.quizAttempt.band === 'full';
+    agentAction =
+      observations.quizAttempt.band === 'full'
+        ? observations.quizNext
+          ? 'feedback_and_next'
+          : 'feedback'
+        : observations.quizAttempt.band === 'skipped'
+          ? observations.quizNext
+            ? 'skipped_and_next'
+            : 'skipped'
+          : 'reteach';
+    questionType = observations.quizPublic?.type ?? null;
+    questionSource = observations.quizPublic?.source_label ?? null;
+  } else if (observations.quizPublic) {
+    agentAction = 'ask';
+    questionType = observations.quizPublic.type ?? null;
+    questionSource = observations.quizPublic.source_label ?? null;
+  } else if (observations.command) {
+    agentAction = `command:${observations.command.action}`;
+  } else if (observations.score) {
+    agentScore = observations.score.score;
+    agentPassed = observations.score.passed;
+    agentMaxScore = 1;
+    agentAction = observations.score.passed
+      ? observations.question
+        ? 'feedback_and_next'
+        : 'feedback'
+      : 'reteach';
+    questionType = observations.question?.type ?? null;
+    questionSource = observations.question?.source_label ?? null;
+  } else if (observations.question) {
+    agentAction = 'ask';
+    questionType = observations.question.type ?? null;
+    questionSource = observations.question.source_label ?? null;
+  } else if (observations.quizComplete) {
+    agentAction = 'complete';
+  } else if (phase === 'explain') {
+    agentAction = 'teach';
+  } else if (phase === 'plan') {
+    agentAction = 'plan';
+  }
+
+  const pendingPlanChange = observations.planChange
+    ? { id: observations.planChange.request_id, change: observations.planChange.change }
+    : null;
+
   return {
     turn_id: turnId,
     phase,
+    mode: sessionMode,
     preface: pre,
     answer: composed.answer,
     speech: composed.speech,
@@ -197,6 +520,18 @@ export async function runTurn(db, { unitId, userText, mode = 'text' }) {
     warnings: composed.warnings ?? [],
     llm: composed.llm ?? { mode: 'mock' },
     command: composed.command ?? null,
+    agent: {
+      action: agentAction,
+      score: agentScore,
+      passed: agentPassed,
+      band: agentBand,
+      raw_score: agentRawScore,
+      max_score: agentMaxScore,
+      question_type: questionType,
+      source_label: questionSource,
+    },
+    active_question: observations.activeQuestion ?? null,
+    pending_plan_change: pendingPlanChange,
     trace,
     memory: {
       unit: ctx.memory.unit,

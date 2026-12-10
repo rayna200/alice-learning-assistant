@@ -73,12 +73,74 @@ export const WEB_RESULTS = [
 ];
 
 export const QUIZ_FIXTURES = {
-  'context-and-rag': {
-    question: '用你自己的话说：RAG 为什么需要检索，而不是把所有材料直接塞进上下文？',
-    expected: '因为上下文有限、噪声大、成本高；检索只取相关片段。',
-  },
-  'agent-loop': {
-    question: 'Agent 循环里“观察结果”这一步解决什么问题？',
-    expected: '它让 Agent 根据行动结果决定下一步，而不是一次性生成。',
-  },
+  'context-and-rag': [
+    {
+      question: '用你自己的话说：RAG 为什么需要检索，而不是把所有材料直接塞进上下文？',
+      expected: '因为上下文有限、噪声大、成本高；检索只取相关片段。',
+      keywords: ['上下文', '噪声', '成本', '相关'],
+    },
+    {
+      question: 'chunk 切得太大或太小，分别会带来什么问题？',
+      expected: '太大噪声多、检索不准；太小上下文不完整、模型接不上。',
+      keywords: ['太大', '噪声', '太小', '不完整'],
+    },
+    {
+      question: 'RAG 的回答为什么需要引用？',
+      expected: '让人能核对答案来自哪段材料，降低幻觉，也方便发现检索错误。',
+      keywords: ['核对', '来源', '幻觉', '检索'],
+    },
+  ],
+  'agent-loop': [
+    {
+      question: 'Agent 循环里“观察结果”这一步解决什么问题？',
+      expected: '它让 Agent 根据行动结果决定下一步，而不是一次性生成。',
+      keywords: ['观察', '结果', '下一步', '修正'],
+    },
+    {
+      question: 'Agent 循环和单次问答的核心区别是什么？',
+      expected: 'Agent 会根据行动结果检查并修正，再决定下一步；单次问答只生成一次。',
+      keywords: ['结果', '修正', '下一步', '循环'],
+    },
+  ],
+  memory: [
+    {
+      question: '短期记忆和长期记忆分别保存什么？',
+      expected: '短期保存当前对话；长期保存跨会话摘要、偏好和薄弱点。',
+      keywords: ['当前对话', '跨会话', '摘要', '偏好', '薄弱点'],
+    },
+    {
+      question: '记忆为什么需要过期或摘要策略？',
+      expected: '避免上下文无限增长、噪声和成本；保留关键信息。',
+      keywords: ['上下文', '噪声', '成本', '摘要'],
+    },
+  ],
+};
+
+export const INTERVIEW_FIXTURES = {
+  'context-and-rag': [
+    {
+      question: '如果线上 RAG 回答不准，你会先排查哪几层？',
+      expected: '先看检索有没有召回正确片段，再看 chunk/embedding、上下文拼接、prompt 和引用。',
+      keywords: ['检索', 'chunk', 'embedding', '上下文', '引用'],
+    },
+    {
+      question: '你会怎么向产品经理解释 RAG 的检索质量？',
+      expected: '用召回率/相关性、噪声、引用可信度和回答准确率来解释，并举一个具体例子。',
+      keywords: ['相关', '噪声', '引用', '准确', '例子'],
+    },
+  ],
+  'agent-loop': [
+    {
+      question: '如果让你设计一个学习 Agent，你会怎么定义它的循环和停止条件？',
+      expected: '目标 → 计划 → 行动 → 观察 → 修正；用预算、完成标准和用户确认来停止。',
+      keywords: ['目标', '计划', '行动', '观察', '修正', '预算'],
+    },
+  ],
+  memory: [
+    {
+      question: '学习 Agent 的记忆应该怎么分层？',
+      expected: '短期对话、长期摘要/偏好/薄弱点，并有过期和召回策略。',
+      keywords: ['对话', '摘要', '偏好', '薄弱点', '召回'],
+    },
+  ],
 };

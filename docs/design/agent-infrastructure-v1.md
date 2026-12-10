@@ -172,7 +172,7 @@ memory_summaries                scope: profile / conversation / unit
 7. **版本**：schema_version、prompt_version、tool_schema_version。
 8. **保留策略**：profile/conversation/unit/turn 长期；artifacts 14 天；debug 30 天；音频不落盘。
 
-补充：`turns.intent` 记录本回合路由（含 command）；`learning_units.teaching_mode` 只记录单元的教学模式，`command`/`chat` 不得覆盖它。当前代码把 `phase` 直接写 `teaching_mode`，加 command 前需要改成 `turns.intent`。
+补充：`turns.intent` 记录本回合路由（含 command）；`learning_units.teaching_mode` 记录会话模式，只由 `PATCH /api/units/:id/mode` 修改。当前实现的会话模式是 `explain/quiz/interview/review`；`check/plan/chat/command` 属于 per-turn intent，不是会话模式。
 
 ## 6. 回合骨架（两张图）
 
@@ -295,7 +295,7 @@ flowchart LR
 ## 11. 开放问题
 
 1. 搜索 provider：博查 / Tavily / Serper / 智谱 / 暂无？先用 mock + 评测集，后接真实 provider。
-2. `teaching_mode` 枚举已定：`explain / check / quiz / review / plan / chat / command`；`meta` 不单独存在，归入 plan/chat。`command` 的词表（skip / repeat / stop）还需要定。
+2. `teaching_mode` 当前实现为会话模式 `explain / quiz / interview / review`，只由 mode API 修改；`turns.intent` 记录每回合 route（含 command/plan/chat/check）。`command` 词表：skip / repeat / stop，另支持“换一题/下一题”。
 3. 侧边栏的"学习记录"是单独 tab，还是和计划/来源合并？
 4. PDF 解析器选型：Day 0 验证中文文本 PDF 的抽取质量；不锁库版本。
 5. 具体模型 ID / provider 版本：Day 0 实测后记录，不在文档里硬编码过时信息。

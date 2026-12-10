@@ -5,6 +5,16 @@ import { VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
 
 type ExpressionName = 'neutral' | 'question' | 'happy';
 
+type SpeechItem = {
+  sentence: string;
+  controller: AbortController;
+  chunks: Float32Array[];
+  done: boolean;
+  error: Error | null;
+  fetchStarted: boolean;
+  wake: (() => void) | null;
+};
+
 const EXPRESSIONS: { id: ExpressionName; label: string }[] = [
   { id: 'neutral', label: '标准' },
   { id: 'question', label: '疑问' },
@@ -21,6 +31,15 @@ export default function AliceViewer() {
   const mountRef = useRef<HTMLDivElement>(null);
   const vrmRef = useRef<VRM | null>(null);
   const expressionRef = useRef<ExpressionName>('neutral');
+  const speakingRef = useRef(false);
+  const mouthRef = useRef(0);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const audioSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const speechQueueRef = useRef<SpeechItem[]>([]);
+  const speechPlayingRef = useRef(false);
+  const speechGenerationRef = useRef(0);
+  const activeFetchesRef = useRef(0);
+  const playbackCursorRef = useRef(0);
   const [status, setStatus] = useState('正在加载爱丽丝…');
   const [expression, setExpression] = useState<ExpressionName>('neutral');
   const [micNote, setMicNote] = useState('');
@@ -122,7 +141,7 @@ export default function AliceViewer() {
 
       if (vrm) {
         const chest = vrm.humanoid?.getNormalizedBoneNode('chest');
-        if (chest) chest.rotation.x = Math.sin(t * 1.2) * 0.012;
+        if (chest) chest.rotation.x = Math.sin(t * 1.2) * 0.03;
 
         const hips = vrm.humanoid?.getNormalizedBoneNode('hips');
         const head = vrm.humanoid?.getNormalizedBoneNode('head');
@@ -130,10 +149,14 @@ export default function AliceViewer() {
         const rightUpperArm = vrm.humanoid?.getNormalizedBoneNode('rightUpperArm');
 
         vrm.scene.position.x = Math.sin(t * 0.55) * 0.008;
-        if (hips) hips.rotation.z = 0.02 + Math.sin(t * 0.55) * 0.006;
-        if (leftUpperArm) leftUpperArm.rotation.x = 0.12 + Math.sin(t * 0.9) * 0.015;
-        if (rightUpperArm) rightUpperArm.rotation.x = 0.18 + Math.sin(t * 0.9 + 0.3) * 0.015;
-        if (head) head.rotation.z = 0.02 + (expressionRef.current === 'question' ? 0.12 : 0) + Math.sin(t * 0.4) * 0.01;
+        vrm.scene.position.y = Math.sin(t * 1.2) * 0.004;
+        if (hips) hips.rotation.z = 0.02 + Math.sin(t * 0.55) * 0.012;
+        if (leftUpperArm) leftUpperArm.rotation.x = 0.12 + Math.sin(t * 0.9) * 0.02;
+        if (rightUpperArm) rightUpperArm.rotation.x = 0.18 + Math.sin(t * 0.9 + 0.3) * 0.02;
+        if (head) {
+          head.rotation.x = speakingRef.current ? Math.sin(t * 7) * 0.012 : 0;
+          head.rotation.z = 0.02 + (expressionRef.current === 'question' ? 0.12 : 0) + Math.sin(t * 0.4) * 0.02;
+        }
 
         blinkCountdown -= delta;
         if (blinkCountdown <= 0 && blinkRemaining <= 0) {
@@ -148,6 +171,7 @@ export default function AliceViewer() {
           blinkRemaining -= delta;
         }
         vrm.expressionManager?.setValue('blink', blink);
+        vrm.expressionManager?.setValue('aa', speakingRef.current ? mouthRef.current : 0);
         vrm.update(delta);
       }
 
@@ -173,6 +197,358 @@ export default function AliceViewer() {
       renderer.dispose();
       renderer.domElement.remove();
       scene.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    const warmup = () => {
+      if (!audioContextRef.current) audioContextRef.current = new AudioContext();
+      if (audioContextRef.current.state === 'suspended') void audioContextRef.current.resume();
+    };
+    window.addEventListener('pointerdown', warmup, { once: true });
+    window.addEventListener('keydown', warmup, { once: true });
+
+    const stopAllSources = () => {
+      for (const source of audioSourcesRef.current) {
+        try {
+          source.stop();
+        } catch {
+          // already stopped
+        }
+      }
+      audioSourcesRef.current.clear();
+    };
+
+    const splitSentences = (text: string) => {
+      const parts: string[] = [];
+      let rest = text.trim();
+      while (rest) {
+        const index = rest.search(/[。！？!?；;\n]/);
+        if (index < 0) break;
+        const sentence = rest.slice(0, index + 1).trim();
+        if (sentence) parts.push(sentence);
+        rest = rest.slice(index + 1);
+      }
+      if (rest.trim()) parts.push(rest.trim());
+      return parts;
+    };
+
+    const createSpeechItem = (sentence: string): SpeechItem => ({
+      sentence,
+      controller: new AbortController(),
+      chunks: [],
+      done: false,
+      error: null,
+      fetchStarted: false,
+      wake: null,
+    });
+
+    const wakeItem = (item: SpeechItem) => {
+      const wake = item.wake;
+      item.wake = null;
+      wake?.();
+    };
+
+    const waitForItem = (item: SpeechItem) =>
+      new Promise<void>((resolve) => {
+        const finish = () => {
+          item.controller.signal.removeEventListener('abort', finish);
+          item.wake = null;
+          resolve();
+        };
+        item.wake = finish;
+        if (item.controller.signal.aborted) finish();
+        else item.controller.signal.addEventListener('abort', finish, { once: true });
+      });
+
+    const bufferedSamples = (item: SpeechItem) =>
+      item.chunks.reduce((total, chunk) => total + chunk.length, 0);
+
+    const startFetch = (item: SpeechItem, generation: number) => {
+      if (item.fetchStarted || item.controller.signal.aborted) return;
+      item.fetchStarted = true;
+      activeFetchesRef.current += 1;
+      void (async () => {
+        try {
+          const res = await fetch('/api/tts/stream', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ text: item.sentence }),
+            signal: item.controller.signal,
+          });
+          if (!res.ok || !res.body) throw new Error(`TTS stream HTTP ${res.status}`);
+
+          const reader = res.body.getReader();
+          let carry = new Uint8Array(0);
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (generation !== speechGenerationRef.current || item.controller.signal.aborted) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            if (!value?.length) continue;
+
+            const merged = new Uint8Array(carry.length + value.length);
+            merged.set(carry);
+            merged.set(value, carry.length);
+            const usable = merged.length - (merged.length % 2);
+            carry = merged.slice(usable);
+            if (usable === 0) continue;
+
+            const samples = new Float32Array(usable / 2);
+            const view = new DataView(merged.buffer, merged.byteOffset, usable);
+            for (let index = 0; index < samples.length; index += 1) {
+              samples[index] = view.getInt16(index * 2, true) / 32768;
+            }
+            item.chunks.push(samples);
+            wakeItem(item);
+          }
+        } catch (error) {
+          if (item.controller.signal.aborted || generation !== speechGenerationRef.current) return;
+          item.error = error instanceof Error ? error : new Error(String(error));
+        } finally {
+          item.done = true;
+          wakeItem(item);
+          activeFetchesRef.current = Math.max(0, activeFetchesRef.current - 1);
+          if (generation === speechGenerationRef.current && !disposed) pumpPrefetch();
+        }
+      })();
+    };
+
+    const pumpPrefetch = () => {
+      if (disposed) return;
+      for (const item of speechQueueRef.current) {
+        // Breezeblue 当前套餐只允许 1 个并发生成；一次只预取一句，
+        // 当前句生成完成后立刻预取下一句，用播放时间掩盖下一句的合成延迟。
+        if (activeFetchesRef.current >= 1) break;
+        if (!item.fetchStarted) startFetch(item, speechGenerationRef.current);
+      }
+    };
+
+    const playStreamingSentence = async (item: SpeechItem, generation: number) => {
+      if (!item.fetchStarted) startFetch(item, generation);
+      pumpPrefetch();
+
+      const ctx = audioContextRef.current ?? new AudioContext();
+      audioContextRef.current = ctx;
+      if (ctx.state === 'suspended') await ctx.resume();
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.connect(ctx.destination);
+
+      let scheduled = false;
+      let lastSource: AudioBufferSourceNode | null = null;
+      const data = new Uint8Array(analyser.fftSize);
+
+      const tick = () => {
+        if (!speakingRef.current || generation !== speechGenerationRef.current) return;
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (const value of data) {
+          const x = (value - 128) / 128;
+          sum += x * x;
+        }
+        mouthRef.current = Math.min(0.8, Math.sqrt(sum / data.length) * 5);
+        requestAnimationFrame(tick);
+      };
+
+      while (true) {
+        if (generation !== speechGenerationRef.current || item.controller.signal.aborted) return;
+
+        if (item.chunks.length === 0) {
+          if (item.done) {
+            if (item.error && !scheduled) throw item.error;
+            break;
+          }
+          await waitForItem(item);
+          continue;
+        }
+
+        // 第一块音频先攒 ~200ms，避免网络抖动时一开口就断。
+        // 预取完成的句子通常已超过这个量，不会额外等待。
+        if (!scheduled && !item.done) {
+          while (bufferedSamples(item) < 24000 * 0.2) {
+            if (
+              item.done ||
+              item.error ||
+              generation !== speechGenerationRef.current ||
+              item.controller.signal.aborted
+            ) {
+              break;
+            }
+            await waitForItem(item);
+          }
+          if (generation !== speechGenerationRef.current || item.controller.signal.aborted) return;
+          if (item.chunks.length === 0) {
+            if (item.error) throw item.error;
+            if (item.done) break;
+            continue;
+          }
+        }
+
+        const samples = item.chunks.shift()!;
+        const buffer = ctx.createBuffer(1, samples.length, 24000);
+        buffer.copyToChannel(samples, 0);
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(analyser);
+        const now = ctx.currentTime;
+        const cursor = playbackCursorRef.current;
+        const startAt = Math.max(now + 0.02, cursor > now ? cursor : now + 0.02);
+        source.start(startAt);
+        playbackCursorRef.current = startAt + buffer.duration;
+        lastSource = source;
+        audioSourcesRef.current.add(source);
+        source.onended = () => {
+          audioSourcesRef.current.delete(source);
+        };
+
+        if (!scheduled) {
+          scheduled = true;
+          speakingRef.current = true;
+          setStatus('爱丽丝正在说…');
+          tick();
+        }
+      }
+
+      if (!scheduled) throw new Error('TTS stream returned no audio');
+
+      await new Promise<void>((resolve) => {
+        const endAt = playbackCursorRef.current;
+        if (!lastSource || ctx.currentTime >= endAt) {
+          resolve();
+          return;
+        }
+        const last = lastSource;
+        const previous = last.onended;
+        last.onended = (event) => {
+          if (typeof previous === 'function') previous.call(last, event);
+          resolve();
+        };
+      });
+
+      if (generation === speechGenerationRef.current) {
+        speakingRef.current = false;
+        mouthRef.current = 0;
+      }
+    };
+
+    const playBrowserSpeech = (sentence: string, generation: number) =>
+      new Promise<void>((resolve) => {
+        const utterance = new SpeechSynthesisUtterance(sentence);
+        utterance.lang = 'zh-CN';
+        utterance.rate = 1;
+        const started = performance.now();
+        const fakeMouth = () => {
+          if (!speakingRef.current || disposed || generation !== speechGenerationRef.current) return;
+          const t = (performance.now() - started) / 1000;
+          mouthRef.current = 0.25 + Math.abs(Math.sin(t * 9)) * 0.35;
+          requestAnimationFrame(fakeMouth);
+        };
+        utterance.onend = () => {
+          speakingRef.current = false;
+          mouthRef.current = 0;
+          resolve();
+        };
+        utterance.onerror = utterance.onend;
+        speakingRef.current = true;
+        setStatus('爱丽丝正在说…');
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utterance);
+        fakeMouth();
+      });
+
+    const playItem = async (item: SpeechItem, generation: number) => {
+      setStatus('爱丽丝正在准备声音…');
+      try {
+        await playStreamingSentence(item, generation);
+      } catch (error) {
+        if (disposed || generation !== speechGenerationRef.current || item.controller.signal.aborted) return;
+        console.error('TTS stream failed; falling back to browser speech', error);
+        await playBrowserSpeech(item.sentence, generation);
+      }
+    };
+
+    const playNext = async () => {
+      if (speechPlayingRef.current || disposed) return;
+      const generation = speechGenerationRef.current;
+      const item = speechQueueRef.current.shift();
+      if (!item) {
+        speakingRef.current = false;
+        mouthRef.current = 0;
+        if (!disposed) setStatus('爱丽丝在这儿');
+        return;
+      }
+      speechPlayingRef.current = true;
+      if (!item.fetchStarted) startFetch(item, generation);
+      pumpPrefetch();
+      setStatus('爱丽丝正在准备声音…');
+      await playItem(item, generation);
+      speechPlayingRef.current = false;
+      if (disposed || generation !== speechGenerationRef.current) return;
+      if (speechQueueRef.current.length > 0) void playNext();
+      else {
+        speakingRef.current = false;
+        mouthRef.current = 0;
+        setStatus('爱丽丝在这儿');
+      }
+    };
+
+    const enqueueSpeech = (text: string) => {
+      if (!text.trim() || disposed) return;
+      for (const sentence of splitSentences(text)) {
+        speechQueueRef.current.push(createSpeechItem(sentence));
+      }
+      pumpPrefetch();
+      if (!speechPlayingRef.current) void playNext();
+    };
+
+    const resetSpeech = () => {
+      speechGenerationRef.current += 1;
+      for (const item of speechQueueRef.current) item.controller.abort();
+      speechQueueRef.current = [];
+      speechPlayingRef.current = false;
+      speakingRef.current = false;
+      mouthRef.current = 0;
+      playbackCursorRef.current = 0;
+      stopAllSources();
+      window.speechSynthesis?.cancel();
+      if (!disposed) setStatus('爱丽丝在这儿');
+    };
+
+    const onReset = () => resetSpeech();
+    const onSentence = (event: Event) => {
+      const detail = (event as CustomEvent<{ text?: string }>).detail;
+      if (detail?.text) enqueueSpeech(detail.text);
+    };
+    const onSpeak = (event: Event) => {
+      const detail = (event as CustomEvent<{ text?: string }>).detail;
+      if (detail?.text) {
+        resetSpeech();
+        enqueueSpeech(detail.text);
+      }
+    };
+    window.addEventListener('alice:speak-reset', onReset);
+    window.addEventListener('alice:speak-sentence', onSentence);
+    window.addEventListener('alice:speak', onSpeak);
+
+    return () => {
+      disposed = true;
+      speechGenerationRef.current += 1;
+      for (const item of speechQueueRef.current) item.controller.abort();
+      speechQueueRef.current = [];
+      window.removeEventListener('alice:speak-reset', onReset);
+      window.removeEventListener('alice:speak-sentence', onSentence);
+      window.removeEventListener('alice:speak', onSpeak);
+      window.removeEventListener('pointerdown', warmup);
+      window.removeEventListener('keydown', warmup);
+      stopAllSources();
+      window.speechSynthesis?.cancel();
+      void audioContextRef.current?.close().catch(() => {});
+      audioContextRef.current = null;
     };
   }, []);
 

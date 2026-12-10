@@ -5,6 +5,12 @@ import { randomUUID } from 'node:crypto';
 
 const DEFAULT_DB = resolve('data/agent-skeleton.db');
 
+export const SESSION_MODES = ['explain', 'quiz', 'interview', 'review'];
+
+export function normalizeMode(mode) {
+  return SESSION_MODES.includes(mode) ? mode : 'explain';
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS learner_profile (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -31,6 +37,7 @@ CREATE TABLE IF NOT EXISTS learning_units (
   target_minutes INTEGER NOT NULL DEFAULT 20,
   status TEXT NOT NULL DEFAULT 'active',
   score_summary_json TEXT NOT NULL DEFAULT '{}',
+  active_question_json TEXT,
   started_at TEXT NOT NULL,
   ended_at TEXT
 );
@@ -119,11 +126,97 @@ CREATE TABLE IF NOT EXISTS materials (
   format TEXT NOT NULL,
   size_bytes INTEGER NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('ready','pending','failed')),
+  embedding_status TEXT NOT NULL DEFAULT 'pending',
   text_chars INTEGER,
   content_hash TEXT NOT NULL UNIQUE,
   stored_path TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS chapters (
+  id TEXT PRIMARY KEY,
+  material_id TEXT NOT NULL REFERENCES materials(id),
+  title TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sections (
+  id TEXT PRIMARY KEY,
+  chapter_id TEXT NOT NULL REFERENCES chapters(id),
+  title TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  page_start INTEGER,
+  page_end INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+  id TEXT PRIMARY KEY,
+  section_id TEXT NOT NULL REFERENCES sections(id),
+  material_id TEXT NOT NULL REFERENCES materials(id),
+  chapter_title TEXT NOT NULL,
+  section_title TEXT NOT NULL,
+  page INTEGER,
+  ordinal INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  token_count INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chunk_embeddings (
+  chunk_id TEXT PRIMARY KEY REFERENCES chunks(id),
+  model TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  vector BLOB NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quiz_sessions (
+  id TEXT PRIMARY KEY,
+  unit_id TEXT NOT NULL REFERENCES learning_units(id),
+  node_id TEXT NOT NULL,
+  material_id TEXT,
+  status TEXT NOT NULL DEFAULT 'ready',
+  question_count INTEGER NOT NULL DEFAULT 0,
+  current_index INTEGER NOT NULL DEFAULT 0,
+  model TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quiz_questions (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES quiz_sessions(id),
+  ordinal INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  public_json TEXT NOT NULL,
+  internal_json TEXT NOT NULL,
+  source_chunk_ids_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ready',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quiz_attempts (
+  id TEXT PRIMARY KEY,
+  question_id TEXT NOT NULL UNIQUE REFERENCES quiz_questions(id),
+  user_answer TEXT NOT NULL,
+  score REAL NOT NULL,
+  band TEXT NOT NULL,
+  missing_points_json TEXT NOT NULL DEFAULT '[]',
+  feedback TEXT NOT NULL,
+  model TEXT,
+  latency_ms INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chapters_material ON chapters(material_id);
+CREATE INDEX IF NOT EXISTS idx_sections_chapter ON sections(chapter_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_material ON chunks(material_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_section ON chunks(section_id);
+CREATE INDEX IF NOT EXISTS idx_quiz_questions_session ON quiz_questions(session_id);
+CREATE INDEX IF NOT EXISTS idx_quiz_sessions_unit ON quiz_sessions(unit_id);
 `;
 
 function now() {
@@ -158,6 +251,18 @@ export function openDb(path = DEFAULT_DB) {
   if (!turnColumns.some((column) => column.name === 'intent')) {
     db.exec('ALTER TABLE turns ADD COLUMN intent TEXT');
   }
+  const unitColumns = db.prepare('PRAGMA table_info(learning_units)').all();
+  if (!unitColumns.some((column) => column.name === 'active_question_json')) {
+    db.exec('ALTER TABLE learning_units ADD COLUMN active_question_json TEXT');
+  }
+  const materialColumns = db.prepare('PRAGMA table_info(materials)').all();
+  if (!materialColumns.some((column) => column.name === 'embedding_status')) {
+    db.exec("ALTER TABLE materials ADD COLUMN embedding_status TEXT NOT NULL DEFAULT 'pending'");
+  }
+  db.prepare(
+    `UPDATE learning_units SET teaching_mode = 'explain'
+     WHERE teaching_mode NOT IN ('explain', 'quiz', 'interview', 'review')`,
+  ).run();
   seedProfile(db);
   seedPlan(db);
   return db;
@@ -235,8 +340,32 @@ export function createUnit(db, { conversationId, nodeId, teachingMode = 'explain
     `INSERT INTO learning_units
      (id, conversation_id, node_id, teaching_mode, target_minutes, status, score_summary_json, started_at)
      VALUES (?, ?, ?, ?, ?, 'active', '{}', ?)`,
-  ).run(id, conversationId, nodeId, teachingMode, targetMinutes, now());
+  ).run(id, conversationId, nodeId, normalizeMode(teachingMode), targetMinutes, now());
   return id;
+}
+
+export function updateUnitMode(db, unitId, mode) {
+  const normalized = normalizeMode(mode);
+  db.prepare(
+    'UPDATE learning_units SET teaching_mode = ?, active_question_json = NULL WHERE id = ?',
+  ).run(normalized, unitId);
+  return normalized;
+}
+
+export function getActiveQuestion(db, unitId) {
+  const row = db.prepare('SELECT active_question_json FROM learning_units WHERE id = ?').get(unitId);
+  return safeJson(row?.active_question_json, null);
+}
+
+export function setActiveQuestion(db, unitId, question) {
+  db.prepare('UPDATE learning_units SET active_question_json = ? WHERE id = ?').run(
+    JSON.stringify(question),
+    unitId,
+  );
+}
+
+export function clearActiveQuestion(db, unitId) {
+  db.prepare('UPDATE learning_units SET active_question_json = NULL WHERE id = ?').run(unitId);
 }
 
 export function createTurn(db, { unitId, mode = 'text' }) {
@@ -394,6 +523,119 @@ export function addPendingPlanChange(db, { unitId, change }) {
   return id;
 }
 
+function planItemById(db, id) {
+  const row = db.prepare('SELECT * FROM study_plan_items WHERE id = ?').get(id);
+  return row ? { ...row, confirmed: Boolean(row.confirmed) } : null;
+}
+
+export function addPlanItem(db, {
+  date,
+  activity,
+  targetMinutes = 20,
+  nodeId = 'context-and-rag',
+  source = 'user',
+}) {
+  const id = `plan_${randomUUID()}`;
+  const ts = now();
+  db.prepare(
+    `INSERT INTO study_plan_items
+     (id, week_start, date, node_id, activity, target_minutes, status, source, confirmed, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'planned', ?, 1, ?, ?)`,
+  ).run(id, weekStartFor(date), date, nodeId, activity, targetMinutes, source, ts, ts);
+  return planItemById(db, id);
+}
+
+export function updatePlanItem(db, id, fields) {
+  const current = planItemById(db, id);
+  if (!current) return null;
+  const sets = [];
+  const values = [];
+  if (fields.date !== undefined) {
+    sets.push('date = ?', 'week_start = ?');
+    values.push(fields.date, weekStartFor(fields.date));
+  }
+  if (fields.activity !== undefined) {
+    sets.push('activity = ?');
+    values.push(fields.activity);
+  }
+  if (fields.target_minutes !== undefined) {
+    sets.push('target_minutes = ?');
+    values.push(fields.target_minutes);
+  }
+  if (fields.status !== undefined) {
+    sets.push('status = ?');
+    values.push(fields.status);
+  }
+  if (fields.node_id !== undefined) {
+    sets.push('node_id = ?');
+    values.push(fields.node_id);
+  }
+  if (sets.length === 0) return current;
+  sets.push('updated_at = ?');
+  values.push(now());
+  db.prepare(`UPDATE study_plan_items SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
+  return planItemById(db, id);
+}
+
+export function deletePlanItem(db, id) {
+  const result = db.prepare('DELETE FROM study_plan_items WHERE id = ?').run(id);
+  return result.changes > 0;
+}
+
+function applyPlanChange(db, unit, change) {
+  const action = change.action ?? (change.id ? 'update' : 'add');
+  if (action === 'add') {
+    return addPlanItem(db, {
+      date: change.date ?? today(),
+      activity: change.activity ?? '复习',
+      targetMinutes: change.target_minutes ?? change.targetMinutes ?? 10,
+      nodeId: change.node_id ?? unit.node_id,
+      source: 'agent',
+    });
+  }
+  if (action === 'update' && change.id) {
+    return updatePlanItem(db, change.id, change);
+  }
+  if (action === 'remove' && change.id) {
+    deletePlanItem(db, change.id);
+    return null;
+  }
+  return null;
+}
+
+export function confirmPlanChange(db, requestId) {
+  const request = db.prepare('SELECT * FROM plan_change_requests WHERE id = ?').get(requestId);
+  if (!request) return null;
+  const unit = getUnit(db, request.unit_id);
+  if (!unit) return null;
+  const change = safeJson(request.change_json, {});
+  const item = applyPlanChange(db, unit, change);
+  db.prepare("UPDATE plan_change_requests SET status = 'confirmed' WHERE id = ?").run(requestId);
+  return { request: { ...request, status: 'confirmed' }, item, change };
+}
+
+export function rejectPlanChange(db, requestId) {
+  const request = db.prepare('SELECT * FROM plan_change_requests WHERE id = ?').get(requestId);
+  if (!request) return null;
+  db.prepare("UPDATE plan_change_requests SET status = 'rejected' WHERE id = ?").run(requestId);
+  return { ...request, status: 'rejected' };
+}
+
+export function listPlanRequests(db, conversationId) {
+  return db
+    .prepare(
+      `SELECT p.* FROM plan_change_requests p
+       JOIN learning_units u ON u.id = p.unit_id
+       WHERE u.conversation_id = ? AND p.status = 'pending'
+       ORDER BY p.created_at DESC`,
+    )
+    .all(conversationId)
+    .map(({ change_json: changeJson, ...request }) => ({
+      ...request,
+      change: safeJson(changeJson, {}),
+    }));
+}
+
 export function findMaterialByHash(db, hash) {
   return db.prepare('SELECT * FROM materials WHERE content_hash = ?').get(hash);
 }
@@ -418,9 +660,266 @@ export function insertMaterial(db, {
 
 export function listMaterials(db) {
   return db.prepare(
-    `SELECT id, title, filename, format, size_bytes, status, text_chars, created_at
-     FROM materials ORDER BY created_at DESC`,
+    `SELECT m.id, m.title, m.filename, m.format, m.size_bytes, m.status,
+            m.embedding_status, m.text_chars, m.stored_path, m.created_at,
+            (SELECT COUNT(*) FROM chunks c WHERE c.material_id = m.id) AS chunk_count
+     FROM materials m ORDER BY m.created_at DESC`,
   ).all();
+}
+
+export function getMaterial(db, id) {
+  return db.prepare('SELECT * FROM materials WHERE id = ?').get(id);
+}
+
+export function updateMaterial(db, id, fields) {
+  const sets = [];
+  const values = [];
+  for (const key of ['title', 'status', 'embedding_status', 'text_chars']) {
+    if (fields[key] !== undefined) {
+      sets.push(`${key} = ?`);
+      values.push(fields[key]);
+    }
+  }
+  if (sets.length === 0) return getMaterial(db, id);
+  db.prepare(`UPDATE materials SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
+  return getMaterial(db, id);
+}
+
+export function deleteMaterialContent(db, materialId) {
+  db.prepare(
+    'DELETE FROM chunk_embeddings WHERE chunk_id IN (SELECT id FROM chunks WHERE material_id = ?)',
+  ).run(materialId);
+  db.prepare('DELETE FROM chunks WHERE material_id = ?').run(materialId);
+  db.prepare(
+    'DELETE FROM sections WHERE chapter_id IN (SELECT id FROM chapters WHERE material_id = ?)',
+  ).run(materialId);
+  db.prepare('DELETE FROM chapters WHERE material_id = ?').run(materialId);
+}
+
+export function insertChapter(db, { id, materialId, title, ordinal }) {
+  db.prepare(
+    'INSERT INTO chapters (id, material_id, title, ordinal, created_at) VALUES (?, ?, ?, ?, ?)',
+  ).run(id, materialId, title, ordinal, now());
+}
+
+export function insertSection(db, { id, chapterId, title, ordinal, pageStart, pageEnd }) {
+  db.prepare(
+    `INSERT INTO sections (id, chapter_id, title, ordinal, page_start, page_end, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(id, chapterId, title, ordinal, pageStart ?? null, pageEnd ?? null, now());
+}
+
+export function insertChunk(db, {
+  id,
+  sectionId,
+  materialId,
+  chapterTitle,
+  sectionTitle,
+  page,
+  ordinal,
+  text,
+  tokenCount,
+  contentHash,
+}) {
+  db.prepare(
+    `INSERT INTO chunks
+     (id, section_id, material_id, chapter_title, section_title, page, ordinal, text, token_count, content_hash, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    sectionId,
+    materialId,
+    chapterTitle,
+    sectionTitle,
+    page ?? null,
+    ordinal,
+    text,
+    tokenCount,
+    contentHash,
+    now(),
+  );
+}
+
+export function insertChunkEmbedding(db, { chunkId, model, dim, vector }) {
+  const buffer = Buffer.isBuffer(vector)
+    ? vector
+    : Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength);
+  db.prepare(
+    `INSERT INTO chunk_embeddings (chunk_id, model, dim, vector, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(chunk_id) DO UPDATE SET model = excluded.model, dim = excluded.dim,
+       vector = excluded.vector, updated_at = excluded.updated_at`,
+  ).run(chunkId, model, dim, buffer, now());
+}
+
+export function listChunks(db, { materialId = null } = {}) {
+  const sql = `SELECT c.*, m.title AS material_title
+    FROM chunks c JOIN materials m ON m.id = c.material_id
+    ${materialId ? 'WHERE c.material_id = ?' : ''}
+    ORDER BY m.created_at DESC, c.ordinal ASC`;
+  const rows = materialId ? db.prepare(sql).all(materialId) : db.prepare(sql).all();
+  return rows;
+}
+
+export function getChunksByIds(db, ids) {
+  if (!ids || ids.length === 0) return [];
+  const placeholders = ids.map(() => '?').join(',');
+  return db.prepare(
+    `SELECT c.*, m.title AS material_title
+     FROM chunks c JOIN materials m ON m.id = c.material_id
+     WHERE c.id IN (${placeholders})`,
+  ).all(...ids);
+}
+
+export function listChunkEmbeddings(db, { materialId = null } = {}) {
+  const sql = `SELECT e.chunk_id, e.model, e.dim, e.vector
+    FROM chunk_embeddings e
+    JOIN chunks c ON c.id = e.chunk_id
+    ${materialId ? 'WHERE c.material_id = ?' : ''}`;
+  return materialId ? db.prepare(sql).all(materialId) : db.prepare(sql).all();
+}
+
+export function createQuizSession(db, {
+  unitId,
+  nodeId,
+  materialId = null,
+  model = null,
+  questions,
+}) {
+  const id = `qs_${randomUUID()}`;
+  const ts = now();
+  db.prepare(
+    `INSERT INTO quiz_sessions
+     (id, unit_id, node_id, material_id, status, question_count, current_index, model, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'ready', ?, 0, ?, ?, ?)`,
+  ).run(id, unitId, nodeId, materialId, questions.length, model, ts, ts);
+  const stmt = db.prepare(
+    `INSERT INTO quiz_questions
+     (id, session_id, ordinal, type, public_json, internal_json, source_chunk_ids_json, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', ?)`,
+  );
+  for (const question of questions) {
+    stmt.run(
+      question.id,
+      id,
+      question.ordinal,
+      question.type,
+      JSON.stringify(question.public),
+      JSON.stringify(question.internal),
+      JSON.stringify(question.sourceChunkIds),
+      ts,
+    );
+  }
+  return getQuizSession(db, id);
+}
+
+export function getQuizSession(db, id) {
+  const session = db.prepare('SELECT * FROM quiz_sessions WHERE id = ?').get(id);
+  if (!session) return null;
+  const questions = listQuizQuestions(db, id);
+  return { ...session, questions };
+}
+
+export function listQuizQuestions(db, sessionId) {
+  return db.prepare(
+    `SELECT * FROM quiz_questions WHERE session_id = ? ORDER BY ordinal ASC`,
+  ).all(sessionId).map((row) => ({
+    ...row,
+    public: safeJson(row.public_json, {}),
+    internal: safeJson(row.internal_json, {}),
+    source_chunk_ids: safeJson(row.source_chunk_ids_json, []),
+  }));
+}
+
+export function getActiveQuizSession(db, unitId) {
+  const row = db.prepare(
+    `SELECT * FROM quiz_sessions
+     WHERE unit_id = ? AND status IN ('ready', 'active') AND current_index < question_count
+     ORDER BY created_at DESC LIMIT 1`,
+  ).get(unitId);
+  return row ? getQuizSession(db, row.id) : null;
+}
+
+export function updateQuizSession(db, id, fields) {
+  const sets = [];
+  const values = [];
+  for (const key of ['status', 'current_index', 'model']) {
+    if (fields[key] !== undefined) {
+      sets.push(`${key} = ?`);
+      values.push(fields[key]);
+    }
+  }
+  if (sets.length === 0) return getQuizSession(db, id);
+  sets.push('updated_at = ?');
+  values.push(now());
+  db.prepare(`UPDATE quiz_sessions SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
+  return getQuizSession(db, id);
+}
+
+export function getQuizQuestion(db, id) {
+  const row = db.prepare('SELECT * FROM quiz_questions WHERE id = ?').get(id);
+  if (!row) return null;
+  const session = db.prepare('SELECT * FROM quiz_sessions WHERE id = ?').get(row.session_id);
+  return {
+    ...row,
+    public: safeJson(row.public_json, {}),
+    internal: safeJson(row.internal_json, {}),
+    source_chunk_ids: safeJson(row.source_chunk_ids_json, []),
+    session,
+  };
+}
+
+export function getQuizAttempt(db, questionId) {
+  const row = db.prepare('SELECT * FROM quiz_attempts WHERE question_id = ?').get(questionId);
+  return row ? { ...row, missing_points: safeJson(row.missing_points_json, []) } : null;
+}
+
+export function insertQuizAttempt(db, {
+  questionId,
+  userAnswer,
+  score,
+  band,
+  missingPoints = [],
+  feedback,
+  model = null,
+  latencyMs = null,
+}) {
+  const id = `qa_${randomUUID()}`;
+  db.prepare(
+    `INSERT INTO quiz_attempts
+     (id, question_id, user_answer, score, band, missing_points_json, feedback, model, latency_ms, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    questionId,
+    userAnswer,
+    score,
+    band,
+    JSON.stringify(missingPoints),
+    feedback,
+    model,
+    latencyMs,
+    now(),
+  );
+  return getQuizAttempt(db, questionId);
+}
+
+export function listConversations(db) {
+  return db
+    .prepare(
+      `SELECT c.id, c.title, c.current_topic, c.created_at,
+              (SELECT COUNT(*) FROM messages m
+               JOIN turns t ON t.id = m.turn_id
+               JOIN learning_units u ON u.id = t.unit_id
+               WHERE u.conversation_id = c.id) AS message_count,
+              (SELECT MAX(t.started_at) FROM turns t
+               JOIN learning_units u ON u.id = t.unit_id
+               WHERE u.conversation_id = c.id) AS last_active_at
+       FROM conversations c
+       ORDER BY COALESCE(last_active_at, c.created_at) DESC
+       LIMIT 50`,
+    )
+    .all();
 }
 
 export function getState(db, conversationId) {
@@ -428,7 +927,11 @@ export function getState(db, conversationId) {
   if (!conversation) return null;
   const units = db
     .prepare('SELECT * FROM learning_units WHERE conversation_id = ? ORDER BY started_at DESC')
-    .all(conversationId);
+    .all(conversationId)
+    .map((unit) => ({
+      ...unit,
+      active_question: safeJson(unit.active_question_json, null),
+    }));
   const turns = db
     .prepare(
       `SELECT t.*, u.node_id FROM turns t
@@ -436,10 +939,33 @@ export function getState(db, conversationId) {
        WHERE u.conversation_id = ? ORDER BY t.started_at DESC LIMIT 20`,
     )
     .all(conversationId);
+  const messages = db
+    .prepare(
+      `SELECT m.id, m.turn_id, m.role, m.text, m.speech_text, m.citations_json, m.created_at, t.intent
+       FROM messages m
+       JOIN turns t ON t.id = m.turn_id
+       JOIN learning_units u ON u.id = t.unit_id
+       WHERE u.conversation_id = ?
+       ORDER BY t.started_at ASC, m.created_at ASC,
+         CASE m.role WHEN 'user' THEN 0 ELSE 1 END`,
+    )
+    .all(conversationId)
+    .map(({ citations_json: citationsJson, ...message }) => ({
+      ...message,
+      citations: safeJson(citationsJson, []),
+    }));
   const memory = db
     .prepare('SELECT * FROM memory_summaries WHERE (scope = ? AND scope_id = ?) OR (scope = ? AND scope_id = ?)')
     .all('conversation', conversationId, 'profile', '1');
-  return { conversation, units, turns, memory, plan: getPlanItems(db, { range: 'all' }) };
+  return {
+    conversation,
+    units,
+    turns,
+    messages,
+    memory,
+    plan: getPlanItems(db, { range: 'all' }),
+    plan_requests: listPlanRequests(db, conversationId),
+  };
 }
 
 export function safeJson(value, fallback) {

@@ -10,13 +10,25 @@ import {
   createUnit,
   getConversation,
   getState,
+  getUnit,
   getPlanItems,
   getMemory,
+  getMaterial,
+  addPlanItem,
+  updatePlanItem,
+  deletePlanItem,
+  confirmPlanChange,
+  rejectPlanChange,
+  updateUnitMode,
+  SESSION_MODES,
+  today,
   findMaterialByHash,
   insertMaterial,
   listMaterials,
+  listConversations,
 } from './db.mjs';
 import { runTurn } from './agent.mjs';
+import { ingestMaterial } from './kb.mjs';
 
 const PORT = Number(process.env.AGENT_PORT ?? 8787);
 const HOST = '127.0.0.1';
@@ -65,15 +77,27 @@ app.post('/api/materials', async (req, reply) => {
       const hash = createHash('sha256').update(buffer).digest('hex');
       const existing = findMaterialByHash(db, hash);
       if (existing) {
+        const existingStats = listMaterials(db).find((item) => item.id === existing.id);
+        let ingestError = null;
+        if ((existingStats?.chunk_count ?? 0) === 0) {
+          try {
+            await ingestMaterial(db, existing);
+          } catch (error) {
+            ingestError = error instanceof Error ? error.message : String(error);
+            errors.push({ filename: original, error: ingestError });
+          }
+        }
+        const row = getMaterial(db, existing.id);
         saved.push({
-          id: existing.id,
-          title: existing.title,
-          filename: existing.filename,
-          format: existing.format,
-          size_bytes: existing.size_bytes,
-          status: existing.status,
-          text_chars: existing.text_chars,
-          created_at: existing.created_at,
+          id: row.id,
+          title: row.title,
+          filename: row.filename,
+          format: row.format,
+          size_bytes: row.size_bytes,
+          status: row.status,
+          embedding_status: row.embedding_status,
+          text_chars: row.text_chars,
+          created_at: row.created_at,
           duplicate: true,
         });
         continue;
@@ -98,15 +122,26 @@ app.post('/api/materials', async (req, reply) => {
         storedPath,
       };
       insertMaterial(db, material);
+      let stats = null;
+      let ingestError = null;
+      try {
+        stats = await ingestMaterial(db, getMaterial(db, id));
+      } catch (error) {
+        ingestError = error instanceof Error ? error.message : String(error);
+        errors.push({ filename: original, error: ingestError });
+      }
+      const savedRow = getMaterial(db, id);
       saved.push({
         id,
         title: material.title,
         filename: original,
         format: material.format,
         size_bytes: material.sizeBytes,
-        status: material.status,
-        text_chars: material.textChars,
-        created_at: new Date().toISOString(),
+        status: savedRow.status,
+        embedding_status: savedRow.embedding_status,
+        text_chars: savedRow.text_chars,
+        chunk_count: stats?.chunks ?? 0,
+        created_at: savedRow.created_at,
         duplicate: false,
       });
     }
@@ -121,6 +156,131 @@ app.post('/api/materials', async (req, reply) => {
   return reply.code(code).send({ materials: saved, errors });
 });
 
+app.post('/api/tts', async (req, reply) => {
+  const { text } = req.body ?? {};
+  if (typeof text !== 'string' || text.trim().length === 0) {
+    return reply.code(400).send({ code: 'EMPTY_TEXT', message: 'text is required' });
+  }
+
+  const apiKey = process.env.BREEZE_API_KEY;
+  const voiceId = process.env.BREEZE_VOICE_ID;
+  if (!apiKey || !voiceId) {
+    return reply.code(503).send({
+      code: 'TTS_NOT_CONFIGURED',
+      message: 'BREEZE_API_KEY / BREEZE_VOICE_ID missing',
+    });
+  }
+
+  const base = (process.env.BREEZE_BASE_URL || 'https://api.breeze.blue/v1').replace(/\/+$/, '');
+  const outputFormat = process.env.BREEZE_OUTPUT_FORMAT || 'mp3';
+  const speakText = text.trim().replace(/\s+/g, ' ').slice(0, 2000);
+  const url = `${base}/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`;
+
+  try {
+    const ttsRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'xi-api-key': apiKey,
+      },
+      body: JSON.stringify({ text: speakText, language_code: 'zh' }),
+      signal: AbortSignal.timeout(30000),
+    });
+
+    if (!ttsRes.ok) {
+      const detail = await ttsRes.text().catch(() => '');
+      return reply.code(502).send({
+        code: 'TTS_FAILED',
+        message: `Breezeblue HTTP ${ttsRes.status}: ${detail.slice(0, 300)}`,
+      });
+    }
+
+    const audio = Buffer.from(await ttsRes.arrayBuffer());
+    return reply
+      .header('content-type', ttsRes.headers.get('content-type') || 'audio/mpeg')
+      .header('cache-control', 'no-store')
+      .send(audio);
+  } catch (error) {
+    return reply.code(504).send({
+      code: 'TTS_TIMEOUT',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+});
+
+app.post('/api/tts/stream', async (req, reply) => {
+  const { text } = req.body ?? {};
+  if (typeof text !== 'string' || text.trim().length === 0) {
+    return reply.code(400).send({ code: 'EMPTY_TEXT', message: 'text is required' });
+  }
+
+  const apiKey = process.env.BREEZE_API_KEY;
+  const voiceId = process.env.BREEZE_VOICE_ID;
+  if (!apiKey || !voiceId) {
+    return reply.code(503).send({
+      code: 'TTS_NOT_CONFIGURED',
+      message: 'BREEZE_API_KEY / BREEZE_VOICE_ID missing',
+    });
+  }
+
+  const base = (process.env.BREEZE_BASE_URL || 'https://api.breeze.blue/v1').replace(/\/+$/, '');
+  const speakText = text.trim().replace(/\s+/g, ' ').slice(0, 1000);
+  const url = `${base}/text-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=pcm`;
+
+  let ttsRes;
+  try {
+    ttsRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'xi-api-key': apiKey,
+      },
+      body: JSON.stringify({ text: speakText, language_code: 'zh' }),
+      signal: AbortSignal.timeout(60000),
+    });
+  } catch (error) {
+    return reply.code(504).send({
+      code: 'TTS_TIMEOUT',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  if (!ttsRes.ok || !ttsRes.body) {
+    const detail = await ttsRes.text().catch(() => '');
+    return reply.code(502).send({
+      code: 'TTS_FAILED',
+      message: `Breezeblue HTTP ${ttsRes.status}: ${detail.slice(0, 300)}`,
+    });
+  }
+
+  reply.hijack();
+  reply.raw.writeHead(200, {
+    'content-type': 'audio/pcm',
+    'cache-control': 'no-store',
+    'x-sample-rate': '24000',
+    'x-channels': '1',
+    'x-bit-depth': '16',
+  });
+
+  const reader = ttsRes.body.getReader();
+  reply.raw.on('close', () => {
+    void reader.cancel().catch(() => {});
+  });
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) reply.raw.write(Buffer.from(value));
+    }
+  } catch {
+    // Client disconnected or provider stream ended unexpectedly.
+  }
+  reply.raw.end();
+});
+
+app.get('/api/conversations', async () => ({ conversations: listConversations(db) }));
+
 app.post('/api/conversations', async (req, reply) => {
   const { title = '新对话', topic = null } = req.body ?? {};
   const id = createConversation(db, { title, topic });
@@ -130,7 +290,8 @@ app.post('/api/conversations', async (req, reply) => {
 app.post('/api/conversations/:id/units', async (req, reply) => {
   const conversation = getConversation(db, req.params.id);
   if (!conversation) return reply.code(404).send({ code: 'CONVERSATION_NOT_FOUND', message: 'conversation not found' });
-  const { node_id: nodeId = 'context-and-rag', teaching_mode: teachingMode = 'explain' } = req.body ?? {};
+  const { node_id: nodeId = 'context-and-rag', teaching_mode: rawMode = 'explain' } = req.body ?? {};
+  const teachingMode = SESSION_MODES.includes(rawMode) ? rawMode : 'explain';
   const id = createUnit(db, { conversationId: conversation.id, nodeId, teachingMode });
   return reply.code(201).send({
     id,
@@ -141,6 +302,88 @@ app.post('/api/conversations/:id/units', async (req, reply) => {
     plan: getPlanItems(db, { range: 'today' }),
     memory: getMemory(db, 'profile', '1')?.summary ?? null,
   });
+});
+
+app.patch('/api/units/:id/mode', async (req, reply) => {
+  const unit = getUnit(db, req.params.id);
+  if (!unit) return reply.code(404).send({ code: 'UNIT_NOT_FOUND', message: 'unit not found' });
+  const { mode } = req.body ?? {};
+  if (!SESSION_MODES.includes(mode)) {
+    return reply.code(400).send({ code: 'INVALID_MODE', message: 'mode must be explain, quiz, interview, or review' });
+  }
+  const saved = updateUnitMode(db, req.params.id, mode);
+  return { id: req.params.id, mode: saved };
+});
+
+const PLAN_STATUSES = new Set(['planned', 'done', 'skipped']);
+
+function planItemFields(body = {}) {
+  const fields = {};
+  if (body.date !== undefined) fields.date = body.date;
+  if (body.activity !== undefined) fields.activity = body.activity;
+  if (body.target_minutes !== undefined) fields.target_minutes = body.target_minutes;
+  if (body.status !== undefined) fields.status = body.status;
+  if (body.node_id !== undefined) fields.node_id = body.node_id;
+  return fields;
+}
+
+function validPlanItem(fields, { partial = false } = {}) {
+  if (!partial || fields.date !== undefined) {
+    if (typeof fields.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(fields.date)) return 'INVALID_DATE';
+  }
+  if (!partial || fields.activity !== undefined) {
+    if (typeof fields.activity !== 'string' || fields.activity.trim().length === 0) return 'INVALID_ACTIVITY';
+  }
+  if (fields.target_minutes !== undefined) {
+    const minutes = Number(fields.target_minutes);
+    if (!Number.isInteger(minutes) || minutes < 5 || minutes > 120) return 'INVALID_MINUTES';
+    fields.target_minutes = minutes;
+  }
+  if (fields.status !== undefined && !PLAN_STATUSES.has(fields.status)) return 'INVALID_STATUS';
+  return null;
+}
+
+app.post('/api/plan-items', async (req, reply) => {
+  const fields = planItemFields(req.body);
+  if (fields.date === undefined) fields.date = today();
+  if (fields.activity === undefined) fields.activity = '复习';
+  const error = validPlanItem(fields);
+  if (error) return reply.code(400).send({ code: error, message: error });
+  const item = addPlanItem(db, {
+    date: fields.date,
+    activity: fields.activity.trim(),
+    targetMinutes: fields.target_minutes ?? 20,
+    nodeId: fields.node_id ?? 'context-and-rag',
+  });
+  return reply.code(201).send({ item, plan: getPlanItems(db, { range: 'all' }) });
+});
+
+app.patch('/api/plan-items/:id', async (req, reply) => {
+  const fields = planItemFields(req.body);
+  const error = validPlanItem(fields, { partial: true });
+  if (error) return reply.code(400).send({ code: error, message: error });
+  if (fields.activity !== undefined) fields.activity = fields.activity.trim();
+  const item = updatePlanItem(db, req.params.id, fields);
+  if (!item) return reply.code(404).send({ code: 'PLAN_ITEM_NOT_FOUND', message: 'plan item not found' });
+  return { item, plan: getPlanItems(db, { range: 'all' }) };
+});
+
+app.delete('/api/plan-items/:id', async (req, reply) => {
+  const deleted = deletePlanItem(db, req.params.id);
+  if (!deleted) return reply.code(404).send({ code: 'PLAN_ITEM_NOT_FOUND', message: 'plan item not found' });
+  return { ok: true, plan: getPlanItems(db, { range: 'all' }) };
+});
+
+app.post('/api/plan-change-requests/:id/confirm', async (req, reply) => {
+  const result = confirmPlanChange(db, req.params.id);
+  if (!result) return reply.code(404).send({ code: 'PLAN_CHANGE_NOT_FOUND', message: 'plan change not found' });
+  return { ...result, plan: getPlanItems(db, { range: 'all' }) };
+});
+
+app.post('/api/plan-change-requests/:id/reject', async (req, reply) => {
+  const result = rejectPlanChange(db, req.params.id);
+  if (!result) return reply.code(404).send({ code: 'PLAN_CHANGE_NOT_FOUND', message: 'plan change not found' });
+  return result;
 });
 
 app.post('/api/units/:id/turns', async (req, reply) => {
@@ -157,6 +400,43 @@ app.post('/api/units/:id/turns', async (req, reply) => {
       code: 'TURN_FAILED',
       message: error instanceof Error ? error.message : String(error),
     });
+  }
+});
+
+app.post('/api/units/:id/turns/stream', async (req, reply) => {
+  const { text } = req.body ?? {};
+  if (typeof text !== 'string' || text.trim().length === 0) {
+    return reply.code(400).send({ code: 'EMPTY_TEXT', message: 'text is required' });
+  }
+
+  reply.hijack();
+  reply.raw.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+
+  const send = (event, data) => {
+    reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    const result = await runTurn(db, {
+      unitId: req.params.id,
+      userText: text.trim(),
+      mode: 'text',
+      onEvent: (event) => send(event.type, event),
+      onDelta: (delta) => send('delta', { text: delta }),
+    });
+    send('done', result);
+    reply.raw.end();
+  } catch (error) {
+    send('error', {
+      code: 'TURN_FAILED',
+      message: error instanceof Error ? error.message : String(error),
+    });
+    reply.raw.end();
   }
 });
 

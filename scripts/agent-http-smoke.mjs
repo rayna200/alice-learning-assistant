@@ -45,9 +45,20 @@ const commandTurn = await json(`/api/units/${unit.id}/turns`, {
 console.log('command:', commandTurn.phase, JSON.stringify(commandTurn.command ?? {}));
 
 const state = await json(`/api/conversations/${conv.id}/state`);
-console.log('state:', { units: state.units.length, turns: state.turns.length, memory: state.memory.length, plan: state.plan.length });
+console.log('state:', {
+  units: state.units.length,
+  turns: state.turns.length,
+  messages: state.messages.length,
+  memory: state.memory.length,
+  plan: state.plan.length,
+});
 console.log('intents:', state.turns.map((t) => t.intent).join(', '));
+console.log('message roles:', state.messages.map((m) => m.role).join(', '));
 console.log('unit teaching_mode:', state.units[0]?.teaching_mode);
+
+const list = await json('/api/conversations');
+const listed = list.conversations.find((item) => item.id === conv.id);
+console.log('conversation list:', list.conversations.length, 'listed messages:', listed?.message_count);
 
 const checks = [
   ['health ok', health.ok === true],
@@ -58,6 +69,9 @@ const checks = [
   ['turn intents persisted', state.turns.some((t) => t.intent === 'explain') && state.turns.some((t) => t.intent === 'command')],
   ['teaching_mode not overwritten', state.units[0]?.teaching_mode === 'explain'],
   ['state persisted', state.turns.length === 2],
+  ['messages persisted', state.messages.length === 4],
+  ['messages paired user/assistant', state.messages.every((m, i) => m.role === (i % 2 === 0 ? 'user' : 'assistant'))],
+  ['conversation list exposes message count', listed?.message_count === 4],
 ];
 let failed = false;
 for (const [name, ok] of checks) {

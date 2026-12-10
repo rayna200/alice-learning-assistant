@@ -4,7 +4,7 @@
 
 ## 一句话规则
 
-只有 **`design/current-v3.md`** 是实现依据。其他都是评审、测试或历史。
+只有 **`design/current-v3.md`（语音/学习 UI 合同）** 和 **`design/agent-runtime-spec-v1.md`（当前 Agent runtime 实现）** 是实现依据。`design/agent-infrastructure-v1.md` 是目标架构 DRAFT，不是已实现契约。`design/grounded-quiz-v1.md` 是真实知识库/出题/评分的 DRAFT，评审通过前不写代码。
 
 ## 文件夹
 
@@ -13,16 +13,22 @@ docs/
 ├── README.md                         ← 你在这里
 ├── design/
 │   ├── current-v3.md                 ← 当前设计（实现契约，v3）
+│   ├── agent-runtime-spec-v1.md      ← 当前 Agent runtime 实现规范
+│   ├── grounded-quiz-v1.md           ← 真实知识库 + 5 题出题/评分 DRAFT
+│   ├── agent-infrastructure-v1.md    ← 目标 Agent 架构 DRAFT
 │   ├── current-v2.6.md               ← 上一版（SUPERSEDED，仅追溯）
 │   └── archive/
 │       └── v1-superseded.md          ← 旧设计（已作废，别照着写）
 ├── review/
+│   ├── 2026-12-10-grounded-quiz-acceptance.md ← 真实 KB/出题/评分验收（interim 3b）
 │   ├── 2026-12-08-v3-eng-review.md            ← v3 工程评审（gstack 框架 + 硬件基线）
 │   ├── 2026-12-05-eng-review-v2.5.md          ← 工程评审
 │   ├── 2026-12-05-independent-checklist-v2.md ← 独立复审核对清单
 │   └── 2026-12-05-adversarial-review.md       ← 对抗评审记录（早期设计）
 ├── test/
 │   └── test-plan-v2.6.md             ← 测试计划（v3 的输入层增量见 OpenSpec change）
+├── adr/
+│   └── 0001-defer-external-supplement.md ← 外部补充链路延期记录
 └── handoff/
     └── 2026-12-09-knowledge-base-handoff.md  ← 知识库交接（换工作区先看这份）
 ```
@@ -35,25 +41,32 @@ docs/
 | 文件 | 是什么 | 版本 / 状态 |
 |---|---|---|
 | `design/current-v3.md` | 当前设计文档，写代码前看这份 | **v3，LOCKED — IMPLEMENTATION CONTRACT** |
+| `design/agent-runtime-spec-v1.md` | 当前 Agent runtime 的真实实现：回合、模式、工具、存储、API、已知缺口 | **CURRENT — Implemented** |
+| `design/grounded-quiz-v1.md` | 真实知识库检索、5 题出题、DeepSeek 评分、验收规则 | **DRAFT — 待评审，未实现** |
+| `design/agent-infrastructure-v1.md` | 目标 Agent 架构 DRAFT：四层存储、目标工具循环、语音层预留 | DRAFT |
 | `design/current-v2.6.md` | 上一版设计，仅用于追溯 | v2.6，SUPERSEDED |
 | `design/archive/v1-superseded.md` | 旧设计，只用于追溯 | v1，SUPERSEDED |
+| `review/2026-12-10-grounded-quiz-acceptance.md` | 真实 KB/5 题/DeepSeek 评分验收：Qwen3.8-max 裁判通过 | PASSED — 残余 2 条边界抽检 |
 | `review/2026-12-08-v3-eng-review.md` | v3 工程评审：Scope/架构/质量/测试/性能 + 本机硬件基线 | READY WITH PREREQUISITES |
 | `review/2026-12-05-eng-review-v2.5.md` | 工程评审：架构、接口、数据、测试、性能 | READY；针对 v2.5/v2.6 |
 | `review/2026-12-05-independent-checklist-v2.md` | 独立复审核对清单：C1-C2 / H1-H16 / M1-M5 / L1-L3 | 已全部 resolved |
 | `review/2026-12-05-adversarial-review.md` | 早期设计的对抗评审：修了什么、没修什么 | 历史记录 |
 | `test/test-plan-v2.6.md` | 测试计划：输入 → 预期 → 断言，含 fixtures | v2.6；PTT 专属用例在 v3 中退役 |
 | `handoff/2026-12-09-knowledge-base-handoff.md` | 知识库交接：已实现的上传入口、未完成的解析/检索、决策与下一步 | 2026-12-09 |
+| `adr/0001-defer-external-supplement.md` | 外部补充（联网）延期决策；当前只做材料优先 | Accepted (deferred) |
 | `../openspec/changes/add-continuous-voice-input/` | v3 输入层变更的 proposal / spec / design / tasks | 规划完成，待 apply |
 | `../concept-map.yaml` | 10 节点概念地图，你直接改 | v1 草稿，可编辑 |
 
 ## 建议阅读顺序
 
 1. `design/current-v3.md` — 先看 §0 Lock record、§2 系统不变量、§4 在线链路、§7 状态机、§14 验收标准。
-2. `openspec/changes/add-continuous-voice-input/` — 输入层的需求、设计与任务。
-3. `review/2026-12-08-v3-eng-review.md` — 想知道为什么这样定、本机能不能跑、还差哪些前置时看。
-4. `test/test-plan-v2.6.md` — 看学习闭环、检索、评分、安全怎么验收；PTT 专属 A1/A2/A6/A13/A14/A16 在 v3 退役。
-5. `review/2026-12-05-eng-review-v2.5.md` — 想知道「为什么这么定」时看。
-6. `design/current-v2.6.md` / `design/archive/v1-superseded.md` — 只在追溯旧决策时看。
+2. `design/agent-runtime-spec-v1.md` — 当前 Agent runtime 实际怎么跑、哪些是 mock/未实现。
+3. `design/agent-infrastructure-v1.md` — 目标 Agent 架构；和 runtime spec 对照看差距。
+4. `openspec/changes/add-continuous-voice-input/` — 输入层的需求、设计与任务。
+5. `review/2026-12-08-v3-eng-review.md` — 想知道为什么这样定、本机能不能跑、还差哪些前置时看。
+6. `test/test-plan-v2.6.md` — 看学习闭环、检索、评分、安全怎么验收；PTT 专属 A1/A2/A6/A13/A14/A16 在 v3 退役。
+7. `review/2026-12-05-eng-review-v2.5.md` — 想知道「为什么这么定」时看。
+8. `design/current-v2.6.md` / `design/archive/v1-superseded.md` — 只在追溯旧决策时看。
 
 ## 当前交互（v3）
 

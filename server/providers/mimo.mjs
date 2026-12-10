@@ -7,7 +7,53 @@ export function mimoEnabled() {
   return process.env.LLM_MODE === 'mimo' && Boolean(KEY);
 }
 
-export async function mimoChat({ messages, model, maxCompletionTokens = 400, temperature = 0.5 }) {
+export async function mimoChat({
+  messages,
+  model,
+  maxCompletionTokens = 400,
+  temperature = 0.5,
+  timeoutMs = 30000,
+  responseFormat = null,
+}) {
+  if (!KEY) throw new Error('MIMO_API_KEY missing');
+  const started = Date.now();
+  const payload = {
+    model,
+    messages,
+    max_completion_tokens: maxCompletionTokens,
+    temperature,
+    thinking: { type: 'disabled' },
+  };
+  if (responseFormat) payload.response_format = responseFormat;
+  const res = await fetch(`${BASE}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${KEY}`,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    const message = body?.error?.message ?? body?.message ?? `MiMo HTTP ${res.status}`;
+    throw new Error(String(message));
+  }
+  return {
+    text: body?.choices?.[0]?.message?.content ?? '',
+    model: body?.model ?? model,
+    usage: body?.usage ?? {},
+    latency_ms: Date.now() - started,
+  };
+}
+
+export async function mimoChatStream({
+  messages,
+  model,
+  maxCompletionTokens = 400,
+  temperature = 0.5,
+  onDelta,
+}) {
   if (!KEY) throw new Error('MIMO_API_KEY missing');
   const started = Date.now();
   const res = await fetch(`${BASE}/chat/completions`, {
@@ -22,18 +68,55 @@ export async function mimoChat({ messages, model, maxCompletionTokens = 400, tem
       max_completion_tokens: maxCompletionTokens,
       temperature,
       thinking: { type: 'disabled' },
+      stream: true,
     }),
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(60000),
   });
-  const body = await res.json().catch(() => null);
   if (!res.ok) {
+    const body = await res.json().catch(() => null);
     const message = body?.error?.message ?? body?.message ?? `MiMo HTTP ${res.status}`;
     throw new Error(String(message));
   }
+  if (!res.body) throw new Error('MiMo returned no stream body');
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let text = '';
+  let usage = {};
+  let modelId = model;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const data = trimmed.slice(5).trim();
+      if (!data || data === '[DONE]') continue;
+      let chunk;
+      try {
+        chunk = JSON.parse(data);
+      } catch {
+        continue;
+      }
+      modelId = chunk.model ?? modelId;
+      const delta = chunk.choices?.[0]?.delta?.content ?? '';
+      if (delta) {
+        text += delta;
+        onDelta?.(delta);
+      }
+      if (chunk.usage) usage = chunk.usage;
+    }
+  }
+
   return {
-    text: body?.choices?.[0]?.message?.content ?? '',
-    model: body?.model ?? model,
-    usage: body?.usage ?? {},
+    text,
+    model: modelId,
+    usage,
     latency_ms: Date.now() - started,
   };
 }
@@ -57,7 +140,7 @@ function citationsFrom(observations) {
   return [...materials, ...web];
 }
 
-export async function mimoCompose({ phase, userText, observations, memory, plan }) {
+function buildMimoMessages({ phase, mode, userText, observations, memory, plan, history }) {
   const materials = (observations.materials ?? []).slice(0, 3).map((hit) => ({
     title: hit.material_title,
     chapter: hit.chapter,
@@ -90,10 +173,12 @@ export async function mimoCompose({ phase, userText, observations, memory, plan 
     '如果用了联网结果，明确说“这是联网查到的”；如果是通用知识，明确说“这是通用知识，不是材料”。',
     '不要在正文里写 chunk id、URL 或引用列表；界面会单独显示来源。',
     '回答 2-6 句，不要写 Markdown 标题。',
+    '第一句尽量短（20 字以内），先给结论，再展开。',
   ].join('\n');
 
   const user = [
     `阶段: ${phase}`,
+    `学习模式: ${mode ?? phase}`,
     `用户: ${userText}`,
     `材料命中: ${JSON.stringify(materials)}`,
     `联网结果: ${JSON.stringify(web)}`,
@@ -101,20 +186,20 @@ export async function mimoCompose({ phase, userText, observations, memory, plan 
     `学习计划: ${JSON.stringify(planItems)}`,
   ].join('\n');
 
-  const model = process.env.MIMO_CHAT_MODEL_FAST || 'mimo-v2.6-flash';
-  const result = await mimoChat({
-    model,
-    messages: [
-      { role: 'system', content: system },
-      { role: 'user', content: user },
-    ],
-    maxCompletionTokens: 400,
-    temperature: 0.5,
-  });
+  const historyMessages = [];
+  for (const turn of history ?? []) {
+    if (turn.user_text) historyMessages.push({ role: 'user', content: turn.user_text });
+    if (turn.assistant_text) historyMessages.push({ role: 'assistant', content: turn.assistant_text });
+  }
 
-  const text = result.text.trim();
-  if (!text) throw new Error('MiMo returned empty text');
+  return [
+    { role: 'system', content: system },
+    ...historyMessages,
+    { role: 'user', content: user },
+  ];
+}
 
+function buildMimoResult({ phase, observations }, result, text) {
   return {
     answer: text,
     speech: text,
@@ -126,5 +211,57 @@ export async function mimoCompose({ phase, userText, observations, memory, plan 
       usage: result.usage,
       latency_ms: result.latency_ms,
     },
+  };
+}
+
+export async function mimoCompose(args) {
+  const messages = buildMimoMessages(args);
+  const model = process.env.MIMO_CHAT_MODEL_FAST || 'mimo-v2.6-flash';
+  const result = await mimoChat({
+    model,
+    messages,
+    maxCompletionTokens: 400,
+    temperature: 0.5,
+  });
+
+  const text = result.text.trim();
+  if (!text) throw new Error('MiMo returned empty text');
+  return buildMimoResult(args, result, text);
+}
+
+export async function mimoComposeStream(args) {
+  const messages = buildMimoMessages(args);
+  const model = process.env.MIMO_CHAT_MODEL_FAST || 'mimo-v2.6-flash';
+  const result = await mimoChatStream({
+    model,
+    messages,
+    maxCompletionTokens: 400,
+    temperature: 0.5,
+    onDelta: args.onDelta,
+  });
+
+  const text = result.text.trim();
+  if (!text) throw new Error('MiMo returned empty text');
+  return buildMimoResult(args, result, text);
+}
+
+export async function mimoGenerateQuiz({ system, user, timeoutMs = 60000 }) {
+  const model = process.env.MIMO_CHAT_MODEL_STRONG || 'mimo-v2.6-pro';
+  const result = await mimoChat({
+    model,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    maxCompletionTokens: 5000,
+    temperature: 0.3,
+    timeoutMs,
+    responseFormat: { type: 'json_object' },
+  });
+  return {
+    text: result.text,
+    model: result.model,
+    usage: result.usage,
+    latency_ms: result.latency_ms,
   };
 }
