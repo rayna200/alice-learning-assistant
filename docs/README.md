@@ -14,6 +14,7 @@ docs/
 ├── design/
 │   ├── current-v3.md                 ← 当前设计（实现契约，v3）
 │   ├── agent-runtime-spec-v1.md      ← 当前 Agent runtime 实现规范
+│   ├── agent-harness-v1.md           ← 有界工具循环 harness DRAFT（待评审）
 │   ├── grounded-quiz-v1.md           ← 真实知识库 + 5 题出题/评分（已实现）
 │   ├── knowledge-base-v1.md          ← RAG v1 知识库设计（历史）
 │   ├── knowledge-ingestion-v3.md     ← RAG v3 入库/父子索引/版本/软删除
@@ -51,6 +52,7 @@ docs/
 |---|---|---|
 | `design/current-v3.md` | 当前设计文档，写代码前看这份 | **v3，LOCKED — IMPLEMENTATION CONTRACT** |
 | `design/agent-runtime-spec-v1.md` | 当前 Agent runtime 的真实实现：回合、模式、工具、存储、API、已知缺口 | **CURRENT — Implemented** |
+| `design/agent-harness-v1.md` | 有界工具循环运行时：程序流程、Workcard、工具分工、预算/失败、断点恢复、黑盒验收 | **DRAFT — 待评审；批准后部分取代 v3/runtime-spec-v1** |
 | `design/grounded-quiz-v1.md` | 真实知识库检索、5 题出题、DeepSeek 评分、验收规则 | **CURRENT — Implemented; PASSED** |
 | `design/knowledge-ingestion-v3.md` | RAG v3 入库：L0-L5、父子索引、artifacts、版本、软删除/重入库 | **CURRENT — Implemented** |
 | `design/knowledge-retrieval-v3.md` | RAG v3 检索：dense+FTS+RRF、rerank、coverage、引用、校准 | **CURRENT — Implemented** |
@@ -76,7 +78,8 @@ docs/
 ## 建议阅读顺序
 
 1. `handoff/2026-12-10-rag-v3-merge-result.md` — 先看合并后代码/数据/验证状态。
-2. `design/current-v3.md` — 先看 §0 Lock record、§2 系统不变量、§4 在线链路、§7 状态机、§14 验收标准。
+2. `design/agent-harness-v1.md` — 下一步 harness 方案（DRAFT，待评审）。
+3. `design/current-v3.md` — 先看 §0 Lock record、§2 系统不变量、§4 在线链路、§7 状态机、§14 验收标准。
 3. `design/agent-runtime-spec-v1.md` — 当前 Agent runtime 实际怎么跑、哪些是 mock/未实现。
 4. `design/grounded-quiz-v1.md` — 真实题/评分链路和验收口径。
 5. `design/knowledge-ingestion-v3.md` / `knowledge-retrieval-v3.md` — RAG v3 入库与检索细节。
