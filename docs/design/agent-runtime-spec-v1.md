@@ -365,7 +365,7 @@ MIMO_API_KEY=***
 4. **计划变更需要确认**：quiz/interview/review 答错时 `update_plan` 写 pending；`POST /api/plan-change-requests/:id/confirm` 才写 `study_plan_items`；`plan` phase 仍只读。
 5. **`command` 的实际副作用**：`skip` 清空当前题，测验/面试/复习模式下会直接出下一题；`repeat` 重念当前题；`stop` 清空当前题。停止 TTS 仍由前端 command 文案触发，不是 runtime 控制音频。
 6. **模式决定默认行为**：会话模式为 quiz/interview/review 时，除 command/plan 外的输入按当前题答案处理；有 active question 时优先评分。explain 模式下 `review` 关键词仍只做记忆召回，不进入复习循环。
-7. **评分是独立的**：真实测验由 `server/quiz.mjs` 调用 DeepSeek Flash 评分，8s 预算、失败 `SCORE_UNAVAILABLE`、不写 attempt；旧 `score_answer` 关键词评分只服务 fixture 兼容路径。
+7. **评分是独立的**：真实测验由 `server/quiz.mjs` 调用 DeepSeek Flash 评分，8s 预算、失败 `SCORE_UNAVAILABLE`、不写 attempt；旧 `score_answer` 关键词评分只服务 fixture 兼容路径。材料重入库导致 source chunk 消失时，旧题判 `stale`，不会静默复用。
 8. **MiMo `affect` 未被使用**：`runTurn` 用 `affectFor(phase)`；`mimoCompose` 返回的 affect 被忽略。
 9. **LLM 降级**：`LLM_MODE=mimo` 且 key 存在时先试 MiMo；失败回退 mock 并写 `MIMO_FALLBACK`。`OLLAMA_CHAT_MODEL` 非空时作为第二个 provider。
 10. **messages 随 state 返回**：`GET /api/conversations/:id/state` 返回消息正文（含 role、intent、citations），AgentSidebar 启动时优先从 localStorage 恢复 conversation/unit，刷新后继续同一会话并回放完整 transcript。

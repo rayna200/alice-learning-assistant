@@ -44,6 +44,9 @@ RAG v3 的入库、父子索引、SQLite/FTS、BGE-M3、RRF、本地 rerank、co
 - PDF 抽取去掉 pdfjs 文本项里的控制字符（`\x01` 等），修复 rerank 对 PDF chunk 打分异常低的问题；已重入库 PDF。
 - 健康接口同时返回顶层与 `retrieval.*` 的 calibrated/thresholds/rerank，兼容 handoff 检查。
 - 知识库 UI 过滤 `role=artifact`；检索本来就排除。
+- `migrateKb()` 会识别旧 quiz 时代的 `chapters/sections/chunks/chunk_embeddings`（没有 `document_version_id`）并丢弃这些不兼容表，再建 v3 schema；旧 materials 继续走 v0 迁移。
+- 软删除的文档再次上传同 hash 时自动恢复，不再卡在“已存在但不可见”。
+- 活跃测验题在来源 chunk 被重入库删除后会被判 stale：清空 active question、标记 session stale，并提示重新出题。
 
 ## 4. 验证结果（2026-12-10）
 

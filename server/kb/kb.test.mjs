@@ -229,3 +229,56 @@ test('migrates the old minimal materials table', () => {
   assert.equal(db.prepare('SELECT MAX(version) AS v FROM schema_version').get().v, 3);
   db.close();
 });
+
+test('migrates legacy quiz-era KB tables without document_version_id', () => {
+  const dir = join(tmpdir(), `kb-migrate-legacy-kb-${Date.now()}.db`);
+  const db = new DatabaseSync(dir);
+  db.exec(`
+    CREATE TABLE materials (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      format TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      embedding_status TEXT NOT NULL DEFAULT 'pending',
+      text_chars INTEGER,
+      content_hash TEXT NOT NULL UNIQUE,
+      stored_path TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE chapters (
+      id TEXT PRIMARY KEY,
+      material_id TEXT NOT NULL REFERENCES materials(id),
+      title TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE sections (
+      id TEXT PRIMARY KEY,
+      chapter_id TEXT NOT NULL REFERENCES chapters(id),
+      title TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE chunks (
+      id TEXT PRIMARY KEY,
+      section_id TEXT NOT NULL REFERENCES sections(id),
+      material_id TEXT NOT NULL REFERENCES materials(id),
+      text TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO materials VALUES ('mat_old','旧材料','old.md','md',100,'ready','pending',100,'hash_old','data/materials/old.md','2026-12-09T00:00:00.000Z');
+    INSERT INTO chapters VALUES ('ch_old','mat_old','旧章',0,'2026-12-09T00:00:00.000Z');
+    INSERT INTO sections VALUES ('sec_old','ch_old','旧节',0,'2026-12-09T00:00:00.000Z');
+    INSERT INTO chunks VALUES ('chk_old','sec_old','mat_old','旧 chunk','2026-12-09T00:00:00.000Z');
+  `);
+  migrateKb(db);
+  const columns = db.prepare('PRAGMA table_info(chapters)').all().map((column) => column.name);
+  assert.ok(columns.includes('document_version_id'));
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM chunks').get().n, 0);
+  const material = db.prepare('SELECT * FROM materials WHERE id = ?').get('mat_old');
+  assert.equal(material.kind, 'base');
+  assert.equal(material.status, 'pending');
+  db.close();
+});

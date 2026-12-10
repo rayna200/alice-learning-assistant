@@ -28,6 +28,8 @@ import {
   createGroundedQuizSession,
   currentQuestion,
   getExistingQuizSession,
+  markQuizSessionStale,
+  quizQuestionIsStale,
   scoreQuizQuestion,
   skipQuizQuestion,
 } from './quiz.mjs';
@@ -318,6 +320,14 @@ export async function runTurn(db, {
   ) {
     if (sessionMode === 'explain') {
       observations.quizError = '请先在右侧切到「测验」模式，我再按你的材料出 5 道题。';
+    } else if (
+      activeQuestion?.session_id &&
+      activeQuestion?.question_id &&
+      quizQuestionIsStale(db, activeQuestion.question_id)
+    ) {
+      markQuizSessionStale(db, activeQuestion.session_id);
+      clearActiveQuestion(db, unitId);
+      observations.quizError = '这道题的来源材料已更新，旧题作废；再发一次“考考我”会按新材料重新出题。';
     } else if (activeQuestion?.session_id && activeQuestion?.question_id) {
       const scored = await callTool(
         'score_answer',

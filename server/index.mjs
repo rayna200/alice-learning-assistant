@@ -208,7 +208,13 @@ app.post('/api/materials', async (req, reply) => {
       const hash = createHash('sha256').update(buffer).digest('hex');
       const existing = getMaterialByHash(db, hash);
       if (existing) {
-        saved.push({ ...existing, duplicate: true, ingest_run_id: null });
+        const material = existing.deleted_at ? restoreMaterial(db, existing.id) : existing;
+        saved.push({
+          ...material,
+          duplicate: true,
+          restored: Boolean(existing.deleted_at),
+          ingest_run_id: null,
+        });
         continue;
       }
 

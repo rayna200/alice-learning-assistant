@@ -662,7 +662,23 @@ function ensureMaterialColumns(db) {
   }
 }
 
+function migrateLegacyKbTables(db) {
+  if (!tableExists(db, 'chapters')) return;
+  const columns = columnNames(db, 'chapters');
+  if (columns.includes('document_version_id')) return;
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('DROP TABLE IF EXISTS chunk_embeddings;');
+    db.exec('DROP TABLE IF EXISTS chunks;');
+    db.exec('DROP TABLE IF EXISTS sections;');
+    db.exec('DROP TABLE IF EXISTS chapters;');
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
 export function migrateKb(db) {
+  migrateLegacyKbTables(db);
   const hasOldMaterials = tableExists(db, 'materials');
   if (hasOldMaterials) {
     const columns = columnNames(db, 'materials');

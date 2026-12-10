@@ -333,8 +333,38 @@ export function skipQuizQuestion(db, { questionId }) {
   return { attempt, question };
 }
 
+function hasMissingSourceChunks(db, ids) {
+  if (!Array.isArray(ids) || ids.length === 0) return true;
+  const placeholders = ids.map(() => '?').join(',');
+  const found = db
+    .prepare(`SELECT COUNT(*) AS n FROM chunks WHERE id IN (${placeholders})`)
+    .get(...ids).n;
+  return found < ids.length;
+}
+
+export function quizQuestionIsStale(db, questionId) {
+  const question = getQuizQuestion(db, questionId);
+  if (!question) return true;
+  return hasMissingSourceChunks(db, question.source_chunk_ids);
+}
+
+export function quizSessionIsStale(db, session) {
+  const ids = (session.questions ?? []).flatMap((question) => question.source_chunk_ids ?? []);
+  return hasMissingSourceChunks(db, ids);
+}
+
+export function markQuizSessionStale(db, sessionId) {
+  return updateQuizSession(db, sessionId, { status: 'stale' });
+}
+
 export function getExistingQuizSession(db, unitId) {
-  return getActiveQuizSession(db, unitId);
+  const session = getActiveQuizSession(db, unitId);
+  if (!session) return null;
+  if (quizSessionIsStale(db, session)) {
+    markQuizSessionStale(db, session.id);
+    return null;
+  }
+  return session;
 }
 
 export { QUESTION_TYPES, TYPE_LABELS, NODE_QUERIES };
