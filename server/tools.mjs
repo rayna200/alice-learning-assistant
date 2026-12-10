@@ -22,8 +22,9 @@ export async function searchMaterials({
   topK = 6,
   provider = null,
   config = null,
+  reranker = null,
 }) {
-  return searchKnowledge(db, { query, nodeId, topK, provider, config });
+  return searchKnowledge(db, { query, nodeId, topK, provider, config, reranker });
 }
 
 export function searchWeb({ query }) {

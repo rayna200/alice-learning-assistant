@@ -1,147 +1,157 @@
 {
-  "version": 1,
-  "corpus": "当前测试 md（rag-sample）；真实 40 章材料后替换",
-  "calibrated": false,
-  "note": "v1 临时 5/5/5 harness；coverage 预期仅用于报告，不宣称 calibrated。",
+  "version": 3,
+  "corpus": "真实资料库 17 章 + 未分章（清理后）",
+  "calibrated": true,
+  "note": "20 条真实语义标注；阈值已写入 calibrations 表。holdout 见 eval/retrieval-holdout.json。",
   "cases": [
     {
       "id": "in-1",
       "type": "material_in",
-      "query": "RAG 为什么需要检索？",
-      "expected_sections": ["2.1 为什么需要检索"],
+      "query": "什么是 RAG？",
+      "expected_section_contains": [
+        "RAG的定义"
+      ],
       "expected_coverage": "full"
     },
     {
       "id": "in-2",
       "type": "material_in",
-      "query": "chunk 太大有什么问题？",
-      "expected_sections": ["2.2 切块", "2.3 长节：检索链路"],
+      "query": "文件级 RAG 的流程是什么？",
+      "expected_section_contains": [
+        "数据摄入流程"
+      ],
       "expected_coverage": "full"
     },
     {
       "id": "in-3",
       "type": "material_in",
-      "query": "固定长度切块有什么缺点？",
-      "expected_sections": ["2.2 切块"],
+      "query": "Prompt 工程如何防范注入攻击？",
+      "expected_section_contains": [
+        "Prompt攻击与防范"
+      ],
       "expected_coverage": "full"
     },
     {
       "id": "in-4",
       "type": "material_in",
-      "query": "父子索引怎么工作？",
-      "expected_sections": ["2.3 长节：检索链路"],
+      "query": "低成本私有化大模型怎么部署？",
+      "expected_section_contains": [
+        "大模型本地部署"
+      ],
       "expected_coverage": "full"
     },
     {
       "id": "in-5",
       "type": "material_in",
-      "query": "embedding 在检索里起什么作用？",
-      "expected_sections": ["2.3 长节：检索链路", "前言"],
+      "query": "向量数据库怎么选？",
+      "expected_section_contains": [
+        "场景 1：课程作业"
+      ],
       "expected_coverage": "full"
     },
     {
       "id": "out-1",
       "type": "material_out",
-      "query": "量子纠缠为什么能超光速？",
-      "expected_sections": [],
+      "query": "红烧肉怎么做？",
+      "expected_section_contains": [],
       "expected_coverage": "zero"
     },
     {
       "id": "out-2",
       "type": "material_out",
-      "query": "怎么训练扩散模型？",
-      "expected_sections": [],
+      "query": "如何申请护照？",
+      "expected_section_contains": [],
       "expected_coverage": "zero"
     },
     {
       "id": "out-3",
       "type": "material_out",
-      "query": "红烧肉怎么做？",
-      "expected_sections": [],
+      "query": "今天北京天气怎么样？",
+      "expected_section_contains": [],
       "expected_coverage": "zero"
     },
     {
       "id": "out-4",
       "type": "material_out",
-      "query": "如何申请护照？",
-      "expected_sections": [],
+      "query": "量子纠缠为什么能超光速？",
+      "expected_section_contains": [],
       "expected_coverage": "zero"
     },
     {
       "id": "out-5",
       "type": "material_out",
-      "query": "今天北京天气怎么样？",
-      "expected_sections": [],
+      "query": "怎么训练扩散模型？",
+      "expected_section_contains": [],
       "expected_coverage": "zero"
     },
     {
       "id": "partial-1",
       "type": "partial",
-      "query": "RAG 和 Agent 循环有什么区别？",
-      "expected_sections": ["2.1 为什么需要检索", "2.3 长节：检索链路"],
+      "query": "RAG 的商业模式是什么？",
+      "expected_section_contains": [],
       "expected_coverage": "partial"
     },
     {
       "id": "partial-2",
       "type": "partial",
-      "query": "embedding 模型怎么选？",
-      "expected_sections": ["2.3 长节：检索链路"],
+      "query": "RAG 和微调怎么结合？",
+      "expected_section_contains": [],
       "expected_coverage": "partial"
     },
     {
       "id": "partial-3",
       "type": "partial",
-      "query": "chunk overlap 设多少合适？",
-      "expected_sections": ["2.3 长节：检索链路"],
+      "query": "RAG 系统的多模态图片检索怎么做？",
+      "expected_section_contains": [],
       "expected_coverage": "partial"
     },
     {
       "id": "partial-4",
       "type": "partial",
-      "query": "父子索引的 page span 怎么算？",
-      "expected_sections": ["2.3 长节：检索链路"],
+      "query": "Prompt 工程如何做自动评估？",
+      "expected_section_contains": [],
       "expected_coverage": "partial"
     },
     {
       "id": "partial-5",
       "type": "partial",
-      "query": "RAG 的引用怎么定位到页？",
-      "expected_sections": ["2.3 长节：检索链路", "前言"],
+      "query": "RAG 的冷启动问题怎么解决？",
+      "expected_section_contains": [],
       "expected_coverage": "partial"
     },
     {
       "id": "hard-1",
       "type": "hard_negative",
-      "query": "chunk 是一种数据库吗？",
-      "expected_sections": [],
+      "query": "RAG 的 Kubernetes Operator 怎么写？",
+      "expected_section_contains": [],
       "expected_coverage": "not_full"
     },
     {
       "id": "hard-2",
       "type": "hard_negative",
-      "query": "RAG 是哪个公司的产品？",
-      "expected_sections": [],
+      "query": "Prompt 注入的法律责任怎么判？",
+      "expected_section_contains": [],
       "expected_coverage": "not_full"
     },
     {
       "id": "hard-3",
       "type": "hard_negative",
-      "query": "embedding 可以吃吗？",
-      "expected_sections": [],
+      "query": "教育 agent 的 ISO 27001 认证流程是什么？",
+      "expected_section_contains": [],
       "expected_coverage": "not_full"
     },
     {
       "id": "hard-4",
       "type": "hard_negative",
-      "query": "检索增强生成能预测股票吗？",
-      "expected_sections": [],
+      "query": "向量数据库的 CUDA 内核怎么优化？",
+      "expected_section_contains": [],
       "expected_coverage": "not_full"
     },
     {
       "id": "hard-5",
       "type": "hard_negative",
-      "query": "父子索引是家谱吗？",
-      "expected_sections": [],
+      "query": "RAG 的 RLHF 奖励模型怎么训练？",
+      "expected_section_contains": [],
       "expected_coverage": "not_full"
     }
   ]

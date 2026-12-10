@@ -3,18 +3,30 @@ import { resolve } from 'node:path';
 import { openDb } from '../server/db.mjs';
 import { createOllamaEmbeddingProvider, loadEmbeddingConfig } from '../server/kb/embed.mjs';
 import { searchKnowledge, validateCitations } from '../server/kb/retrieval.mjs';
+import { createReranker, getRerankConfig } from '../server/kb/rerank.mjs';
 
 const dbPath = resolve(process.env.AGENT_DB || 'data/agent-skeleton.db');
 const strict = process.argv.includes('--strict');
 const strictCoverage = process.argv.includes('--strict-coverage');
-const labels = JSON.parse(await readFile(resolve('eval/retrieval-labels.json'), 'utf8'));
+const labelsArgIndex = process.argv.indexOf('--labels');
+const labelsPath = resolve(
+  labelsArgIndex >= 0 && process.argv[labelsArgIndex + 1]
+    ? process.argv[labelsArgIndex + 1]
+    : 'eval/retrieval-labels.json',
+);
+const labels = JSON.parse(await readFile(labelsPath, 'utf8'));
 const db = openDb(dbPath);
 const provider = createOllamaEmbeddingProvider(loadEmbeddingConfig());
+const reranker = process.argv.includes('--no-rerank')
+  ? null
+  : createReranker(getRerankConfig());
+if (reranker) await reranker.warmup();
 
 await searchKnowledge(db, {
   query: 'warmup',
   topK: 1,
   provider,
+  reranker,
 });
 
 const rows = [];
@@ -28,11 +40,15 @@ for (const testCase of labels.cases) {
     query: testCase.query,
     topK: 6,
     provider,
+    reranker,
   });
-  const sections = result.hits.map((hit) => hit.section);
-  const recall = testCase.expected_sections.length === 0
+  const sections = result.hits.flatMap((hit) => [hit.section, hit.heading_path]);
+  const expectedSections = testCase.expected_sections ?? [];
+  const expectedContains = testCase.expected_section_contains ?? [];
+  const recall = expectedSections.length === 0 && expectedContains.length === 0
     ? null
-    : testCase.expected_sections.some((section) => sections.includes(section));
+    : expectedSections.some((section) => sections.includes(section)) ||
+      expectedContains.some((needle) => sections.some((section) => section.includes(needle)));
   const coverageOk = testCase.expected_coverage === 'not_full'
     ? result.coverage !== 'full'
     : result.coverage === testCase.expected_coverage;
@@ -57,7 +73,12 @@ for (const testCase of labels.cases) {
     expected: testCase.expected_coverage,
     recall,
     citations: result.citations.length,
+    top_dense: result.meta.top_dense_score,
+    term: result.meta.term_coverage,
+    rerank_top: result.meta.rerank?.top_score ?? null,
+    lexical: result.meta.candidates.lexical,
     ms: result.meta.elapsed_ms,
+    rerank_ms: result.meta.rerank?.latency_ms ?? null,
   });
 }
 

@@ -1,27 +1,30 @@
 # 知识库设计总览（索引）
 
-Date: 2026-12-09
-Status: **DRAFT — v1 已收敛**
-说明: 知识库设计按「摄入（写路径）」和「检索（读路径）」拆成两份文档；本文件只做索引与共享约定。
+Date: 2026-12-10
+Status: **v3 已实现（个人使用；小样本校准）**
+说明: 知识库设计按「摄入（写路径）」和「检索（读路径）」拆成两份文档；本文件只做索引与共享约定。v1 文档保留为历史，当前实现以 v3 为准。
 
-## 当前状态（2026-12-09）
+## 当前状态（2026-12-10）
 
 | 能力 | 状态 |
 |---|---|
 | 章 = collection，可含多个文档 | 已实现（一个文件夹 = 一章） |
-| md / html / txt / pptx → L0-L5 → 真实 BGE-M3 → ready | 已实现 |
+| md / html / txt / pptx / pdf → L0-L5 → 真实 BGE-M3 → ready | 已实现；docx 未接 |
 | md 结构/切块/span/chunk ID/三级视图 | 已实现 |
-| 检索（`search_materials` 切 SQLite） | **已实现**：dense+FTS+RRF、child-first + section 展开、coverage、citations；真实 5/5/5 校准待做 |
-| PDF ingest | 上传接收，解析/入库待接 |
+| 父子索引 | 已实现：section 父块 + chunk 子块；`parent_unit`/`child_unit`/`chapter_unit` 视图；section/chapter 父向量 |
+| 检索（`search_materials` 切 SQLite） | **v3 已实现**：dense+FTS+RRF、去重、本地 cross-encoder rerank、coverage、citations、追问继承、partial 回答、检索诊断 |
+| 文档运维 | 软删除/恢复、重试/重入库、role 归类、library tree |
+| 5/5/5 检索校准 | 20 条校准 + 13 条 holdout；已写入 `calibrations` |
 | 热点/外部信息 | 未接；schema 预留 |
-| 5/5/5 检索校准 | 未做；v1 先带 `RETRIEVAL_UNCALIBRATED` |
 
-## 两份文档
+## 两份文档（v3）
 
 | 文档 | 负责 | 不负责 |
 |---|---|---|
-| [`knowledge-ingestion-v1.md`](./knowledge-ingestion-v1.md) | 基础学习材料、实时知识热点、外部信息 → 解析、结构、切块、embedding、入库、存储 schema、版本/生命周期、节点映射、编排 | 查询、排序、覆盖率、回答 |
-| [`knowledge-retrieval-v1.md`](./knowledge-retrieval-v1.md) | 查询理解、候选生成、稠密+词法融合、section 展开、覆盖率门、引用、上下文 | 内容如何解析/切块/入库；rerank/多模式（后续） |
+| [`knowledge-ingestion-v3.md`](./knowledge-ingestion-v3.md) | 资料 → 解析、结构、切块、embedding、入库、schema、版本/生命周期、角色/软删除、清理与重入库 | 查询、排序、覆盖率、回答 |
+| [`knowledge-retrieval-v3.md`](./knowledge-retrieval-v3.md) | 查询理解、候选生成、dense+FTS+RRF、rerank、coverage、引用、回答层、评测 | 内容如何解析/切块/入库；section-first/chapter-first（后续） |
+
+历史版本：[`knowledge-ingestion-v1.md`](./knowledge-ingestion-v1.md)、[`knowledge-retrieval-v1.md`](./knowledge-retrieval-v1.md)。
 
 **为什么拆**：摄入是写路径，检索是读路径；两者只共享 `IndexUnit` 契约。这样摄入可以用假 embedding/内存索引测试，检索可以用固定 fixture 测试，后期开发不会互相绑死。
 

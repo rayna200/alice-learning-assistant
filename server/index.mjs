@@ -21,9 +21,14 @@ import {
   getMaterialByHash,
   getMaterialTree,
   listMaterials,
+  reingestMaterial,
+  restoreMaterial,
+  setMaterialRole,
+  softDeleteMaterial,
 } from './kb/store.mjs';
 import { createOllamaEmbeddingProvider, loadEmbeddingConfig } from './kb/embed.mjs';
 import { startIngestWorker } from './kb/ingest.mjs';
+import { createReranker, getRerankConfig } from './kb/rerank.mjs';
 import {
   getRetrievalCalibration,
   getRetrievalConfig,
@@ -39,6 +44,8 @@ await mkdir(ARTIFACT_DIR, { recursive: true });
 const db = openDb();
 const embeddingConfig = loadEmbeddingConfig(process.env);
 const retrievalConfig = getRetrievalConfig(process.env);
+const rerankConfig = getRerankConfig(process.env);
+const reranker = createReranker(rerankConfig);
 const embeddingProvider = createOllamaEmbeddingProvider(embeddingConfig);
 const ingestWorker = startIngestWorker(db, { provider: embeddingProvider });
 const consoleHtml = readFileSync(new URL('./console.html', import.meta.url), 'utf8');
@@ -69,6 +76,7 @@ app.get('/api/health', async () => {
         full: retrievalConfig.tFull,
         partial: retrievalConfig.tPartial,
       },
+      rerank: reranker?.status() ?? { enabled: false },
     },
     at: new Date().toISOString(),
   };
@@ -82,6 +90,38 @@ app.get('/api/materials/:id/tree', async (req, reply) => {
   const tree = getMaterialTree(db, req.params.id);
   if (!tree) return reply.code(404).send({ code: 'MATERIAL_NOT_FOUND', message: 'material not found' });
   return tree;
+});
+
+app.delete('/api/materials/:id', async (req, reply) => {
+  const material = db.prepare('SELECT id FROM materials WHERE id = ?').get(req.params.id);
+  if (!material) return reply.code(404).send({ code: 'MATERIAL_NOT_FOUND', message: 'material not found' });
+  return { material: softDeleteMaterial(db, req.params.id) };
+});
+
+app.post('/api/materials/:id/restore', async (req, reply) => {
+  const material = db.prepare('SELECT id FROM materials WHERE id = ?').get(req.params.id);
+  if (!material) return reply.code(404).send({ code: 'MATERIAL_NOT_FOUND', message: 'material not found' });
+  return { material: restoreMaterial(db, req.params.id) };
+});
+
+app.patch('/api/materials/:id', async (req, reply) => {
+  const role = req.body?.role;
+  if (!['course', 'reference', 'artifact'].includes(role)) {
+    return reply.code(400).send({ code: 'INVALID_ROLE', message: 'role must be course/reference/artifact' });
+  }
+  const material = db.prepare('SELECT id FROM materials WHERE id = ?').get(req.params.id);
+  if (!material) return reply.code(404).send({ code: 'MATERIAL_NOT_FOUND', message: 'material not found' });
+  return { material: setMaterialRole(db, req.params.id, role) };
+});
+
+app.post('/api/materials/:id/reingest', async (req, reply) => {
+  try {
+    return reply.code(202).send({ run: reingestMaterial(db, req.params.id) });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = message === 'MATERIAL_NOT_FOUND' ? 404 : 409;
+    return reply.code(code).send({ code: message, message });
+  }
 });
 
 app.get('/api/ingest-runs/:id', async (req, reply) => {
@@ -108,6 +148,7 @@ app.post('/api/retrieval/preview', async (req, reply) => {
       topK: Number(topK) || 6,
       provider: embeddingProvider,
       config: retrievalConfig,
+      reranker,
     });
   } catch (error) {
     return reply.code(500).send({
@@ -235,6 +276,7 @@ app.post('/api/units/:id/turns', async (req, reply) => {
       mode: 'text',
       embeddingProvider,
       retrievalConfig,
+      reranker,
     });
     return result;
   } catch (error) {
@@ -260,6 +302,11 @@ app.listen({ port: PORT, host: HOST }).then(() => {
   console.log(`agent skeleton: http://${HOST}:${PORT}/agent`);
   console.log(`kb ingest: ${embeddingProvider.kind}/${embeddingProvider.model} (${embeddingProvider.dim}d)`);
   console.log(`db: ${new URL('../data/agent-skeleton.db', import.meta.url).pathname}`);
+  if (reranker) {
+    reranker.warmup()
+      .then(() => console.log(`rerank ready: ${reranker.model}`))
+      .catch((error) => console.error('[rerank] warmup failed:', error.message));
+  }
 }).catch((error) => {
   console.error(error);
   process.exit(1);

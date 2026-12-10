@@ -133,6 +133,40 @@ async function pptxToMarkdown(buffer, filename) {
   return parts.join('\n');
 }
 
+async function pdfToMarkdown(buffer, filename) {
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const doc = await pdfjs.getDocument({
+    data: new Uint8Array(buffer),
+    useSystemFonts: true,
+    disableFontFace: true,
+    isEvalSupported: false,
+  }).promise;
+  const parts = [`# ${filenameStem(filename)}`];
+  let textPages = 0;
+  try {
+    for (let number = 1; number <= doc.numPages; number += 1) {
+      const page = await doc.getPage(number);
+      const content = await page.getTextContent();
+      const text = content.items
+        .map((item) => String(item.str ?? ''))
+        .join(' ')
+        .normalize('NFKC')
+        .replace(/(?<=[\p{Script=Han}])\s+(?=[\p{Script=Han}])/gu, '')
+        .replace(/\s+([，。！？；：、,.!?;:])/gu, '$1')
+        .replace(/([，。！？；：、])\s+/gu, '$1')
+        .replace(/\s+/gu, ' ')
+        .trim();
+      if (!text) continue;
+      textPages += 1;
+      parts.push(`\n## 第 ${number} 页\n\n${text}`);
+    }
+  } finally {
+    await doc.destroy();
+  }
+  if (textPages === 0) throw kbError('PDF_NO_TEXT');
+  return parts.join('\n');
+}
+
 export async function extractDocument({ format, buffer, filename }) {
   const normalized = format === 'htm' ? 'html' : format;
   if (normalized === 'md' || normalized === 'txt') {
@@ -144,7 +178,10 @@ export async function extractDocument({ format, buffer, filename }) {
   if (normalized === 'pptx') {
     return { markdown: await pptxToMarkdown(buffer, filename), parserVersion: 'pptx-v1' };
   }
+  if (normalized === 'pdf') {
+    return { markdown: await pdfToMarkdown(buffer, filename), parserVersion: 'pdf-v1' };
+  }
   throw kbError('FORMAT_NOT_IMPLEMENTED', `format ${format}`);
 }
 
-export { htmlToMarkdown, pptxToMarkdown };
+export { htmlToMarkdown, pdfToMarkdown, pptxToMarkdown };

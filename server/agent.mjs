@@ -9,6 +9,8 @@ import {
 } from './db.mjs';
 import { compose as composeMock, affectFor, preface, route } from './mock-llm.mjs';
 import { mimoEnabled, mimoCompose } from './providers/mimo.mjs';
+import { ollamaChatEnabled, ollamaCompose } from './providers/ollama-chat.mjs';
+import { buildCitations } from './kb/retrieval.mjs';
 import {
   getPlan,
   recall,
@@ -26,20 +28,42 @@ function eventPayload(trace) {
   };
 }
 
+function buildRetrievalQuery(userText, recentTurns) {
+  const previous = recentTurns.at(-1);
+  if (!previous?.user_text) return userText;
+  const followUp = /^(为什么|那|这|它|他|她|继续|还有|然后|所以|具体|举个例子|展开|再说|呢)/u.test(
+    userText.trim(),
+  );
+  return followUp ? `${previous.user_text} ${userText}` : userText;
+}
+
 async function composeAnswer(args) {
-  if (mimoEnabled() && (args.phase === 'explain' || args.phase === 'chat')) {
-    try {
-      return await mimoCompose(args);
-    } catch (error) {
+  const providers = [];
+  if (mimoEnabled()) providers.push({ compose: mimoCompose, warning: 'MIMO_FALLBACK' });
+  if (ollamaChatEnabled()) providers.push({ compose: ollamaCompose, warning: 'OLLAMA_FALLBACK' });
+
+  if (args.phase === 'explain' || args.phase === 'chat') {
+    let lastError = null;
+    let lastWarning = null;
+    for (const provider of providers) {
+      try {
+        return await provider.compose(args);
+      } catch (error) {
+        lastError = error;
+        lastWarning = provider.warning;
+      }
+    }
+    if (lastWarning) {
       const fallback = composeMock(args);
-      fallback.warnings = [...(fallback.warnings ?? []), 'MIMO_FALLBACK'];
+      fallback.warnings = [...(fallback.warnings ?? []), lastWarning];
       fallback.llm = {
         mode: 'mock',
-        reason: error instanceof Error ? error.message : String(error),
+        reason: lastError instanceof Error ? lastError.message : String(lastError),
       };
       return fallback;
     }
   }
+
   const result = composeMock(args);
   result.llm = { mode: 'mock' };
   return result;
@@ -51,6 +75,7 @@ export async function runTurn(db, {
   mode = 'text',
   embeddingProvider = null,
   retrievalConfig = null,
+  reranker = null,
 }) {
   const started = performance.now();
   const ctx = getUnitContext(db, unitId);
@@ -136,36 +161,28 @@ export async function runTurn(db, {
       { node_id: unit.node_id },
       () => startQuiz({ nodeId: unit.node_id }),
     );
-  } else if (phase === 'explain') {
+  } else if (
+    routed.needsKnowledge &&
+    ['explain', 'check', 'chat'].includes(phase)
+  ) {
+    const topK = phase === 'check' ? 4 : 6;
+    const query = buildRetrievalQuery(userText, ctx.recentTurns);
     const retrieval = await callTool(
       'search_materials',
-      { query: userText, node_id: unit.node_id, top_k: 6 },
+      { query, node_id: null, top_k: topK },
       () => searchMaterials({
         db,
-        query: userText,
-        nodeId: unit.node_id,
-        topK: 6,
+        query,
+        nodeId: null,
+        topK,
         provider: embeddingProvider,
         config: retrievalConfig,
+        reranker,
       }),
     );
     observations.retrieval = retrieval;
-    observations.materials = retrieval?.coverage === 'full' ? (retrieval.hits ?? []) : [];
-  } else if (phase === 'check') {
-    const retrieval = await callTool(
-      'search_materials',
-      { query: userText, node_id: unit.node_id, top_k: 4 },
-      () => searchMaterials({
-        db,
-        query: userText,
-        nodeId: unit.node_id,
-        topK: 4,
-        provider: embeddingProvider,
-        config: retrievalConfig,
-      }),
-    );
-    observations.retrieval = retrieval;
-    observations.materials = retrieval?.coverage === 'full' ? (retrieval.hits ?? []) : [];
+    observations.coverage = retrieval?.coverage ?? 'zero';
+    observations.materials = retrieval && retrieval.coverage !== 'zero' ? (retrieval.hits ?? []) : [];
   }
 
   const composed = await composeAnswer({
@@ -181,16 +198,14 @@ export async function runTurn(db, {
       ...new Set([...(composed.warnings ?? []), ...observations.retrieval.warnings]),
     ];
   }
-  if (phase === 'explain' && observations.retrieval) {
+  if (observations.retrieval && ['explain', 'chat'].includes(phase)) {
     const coverage = observations.retrieval.coverage;
-    if (coverage === 'partial') {
-      composed.answer = '这份资料只覆盖了一部分。你能把问题缩小到某一节，或者先问其中一个点吗？';
-      composed.speech = '这份资料只覆盖了一部分，你能把问题缩小一点吗？';
-      composed.citations = [];
-    } else if (coverage === 'zero') {
+    if (coverage === 'zero') {
       composed.answer = '这份资料里没讲这个点，我也不想编。要不要换一个材料或节点，或者让我用通用知识做个简短回答？';
       composed.speech = '这份资料里没讲，我不想编；要不要换材料或节点？';
       composed.citations = [];
+    } else if (composed.source_hits?.length) {
+      composed.citations = buildCitations(composed.source_hits, { max: 3 });
     } else {
       composed.citations = observations.retrieval.citations ?? [];
     }
@@ -207,7 +222,7 @@ export async function runTurn(db, {
   });
   addEvent(db, { turnId, type: 'compose', payload: { phase, citations: composed.citations.length } });
 
-  if (phase === 'explain' && observations.materials?.length > 0) {
+  if (['explain', 'chat'].includes(phase) && observations.materials?.length > 0) {
     const first = observations.materials[0];
     const note = `用户问了「${userText}」；材料命中《${first.material_title}》${first.chapter} · ${first.section}。`;
     const remembered = await callTool(

@@ -219,11 +219,13 @@ test('migrates the old minimal materials table', () => {
   assert.equal(material.kind, 'base');
   assert.equal(material.status, 'pending');
   assert.equal(material.trust_tier, 'T0');
+  assert.equal(material.role, 'course');
+  assert.equal(material.deleted_at, null);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM artifacts').get().n, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM snapshots').get().n, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ingest_runs').get().n, 1);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM collections').get().n, 1);
   assert.ok(material.collection_id);
-  assert.equal(db.prepare('SELECT MAX(version) AS v FROM schema_version').get().v, 2);
+  assert.equal(db.prepare('SELECT MAX(version) AS v FROM schema_version').get().v, 3);
   db.close();
 });

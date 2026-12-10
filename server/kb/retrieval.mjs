@@ -14,6 +14,8 @@ const RETRIEVAL_DEFAULTS = {
   sectionTokenBudget: 1200,
   tFull: 0.60,
   tPartial: 0.45,
+  tRerankFull: 0.82,
+  tRerankPartial: 0.18,
   minTermCoverage: 0.2,
   minZeroTermCoverage: 0.15,
   maxCitations: 3,
@@ -35,6 +37,8 @@ export function getRetrievalConfig(env = process.env) {
     ...RETRIEVAL_DEFAULTS,
     tFull: value('RETRIEVAL_T_FULL', RETRIEVAL_DEFAULTS.tFull),
     tPartial: value('RETRIEVAL_T_PARTIAL', RETRIEVAL_DEFAULTS.tPartial),
+    tRerankFull: value('RETRIEVAL_RERANK_FULL', RETRIEVAL_DEFAULTS.tRerankFull),
+    tRerankPartial: value('RETRIEVAL_RERANK_PARTIAL', RETRIEVAL_DEFAULTS.tRerankPartial),
   };
 }
 
@@ -51,9 +55,16 @@ export function getRetrievalCalibration(db) {
   const full = Number(payload.threshold_full ?? payload.t_full);
   const partial = Number(payload.threshold_partial ?? payload.t_partial);
   if (!Number.isFinite(full) || !Number.isFinite(partial)) return null;
+  const rerankFull = Number(payload.rerank_full ?? payload.t_rerank_full);
+  const rerankPartial = Number(payload.rerank_partial ?? payload.t_rerank_partial);
   return {
     calibrated: true,
-    thresholds: { full, partial },
+    thresholds: {
+      full,
+      partial,
+      ...(Number.isFinite(rerankFull) ? { rerank_full: rerankFull } : {}),
+      ...(Number.isFinite(rerankPartial) ? { rerank_partial: rerankPartial } : {}),
+    },
     calibrated_at: row.calibrated_at,
     labels_hash: row.labels_hash,
     payload,
@@ -108,6 +119,7 @@ function denseCandidates(db, { queryVector, active, nodeScope, now, limit }) {
         AND ce.status = 'active'
        WHERE dv.is_current = 1 AND dv.status = 'ready'
          AND m.kind = 'base' AND m.status = 'ready'
+         AND m.deleted_at IS NULL AND m.role <> 'artifact'
          AND s.status = 'active'
          AND (m.expires_at IS NULL OR m.expires_at > ?)
          ${scopeSql(nodeScope)}
@@ -154,6 +166,7 @@ function lexicalCandidates(db, { query, nodeScope, now, limit }) {
        WHERE chunk_fts MATCH ?
          AND dv.is_current = 1 AND dv.status = 'ready'
          AND m.kind = 'base' AND m.status = 'ready'
+         AND m.deleted_at IS NULL AND m.role <> 'artifact'
          AND s.status = 'active'
          AND (m.expires_at IS NULL OR m.expires_at > ?)
          ${scopeSql(nodeScope)}
@@ -216,6 +229,28 @@ function fuse(dense, lexical, rrfK) {
     );
 }
 
+function dedupeRanked(ranked) {
+  const seen = new Set();
+  const seenTexts = [];
+  return ranked.filter((hit) => {
+    const key = String(hit.text ?? '').replace(/\s+/gu, ' ').trim().toLowerCase();
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    if (
+      key.length >= 80 &&
+      seenTexts.some(
+        (previous) =>
+          previous.length >= 80 && (previous.includes(key) || key.includes(previous)),
+      )
+    ) {
+      return false;
+    }
+    seen.add(key);
+    seenTexts.push(key);
+    return true;
+  });
+}
+
 function aggregateSections(ranked, { sectionTop, maxPerSection, topK }) {
   const sectionMap = new Map();
   for (const hit of ranked) {
@@ -224,11 +259,12 @@ function aggregateSections(ranked, { sectionTop, maxPerSection, topK }) {
     }
     sectionMap.get(hit.section_id).hits.push(hit);
   }
+  const hitScore = (hit) => hit.rerank_score ?? hit.score ?? hit.rrf_score;
   const sections = [...sectionMap.values()].map((section) => {
     const sorted = [...section.hits].sort(
-      (a, b) => b.rrf_score - a.rrf_score || a.chunk_id.localeCompare(b.chunk_id),
+      (a, b) => hitScore(b) - hitScore(a) || a.chunk_id.localeCompare(b.chunk_id),
     );
-    const top = sorted.slice(0, 2).map((hit) => hit.rrf_score);
+    const top = sorted.slice(0, 2).map(hitScore);
     const score = top[0] + 0.1 * (top.reduce((sum, value) => sum + value, 0) / top.length);
     const topDense = Math.max(...sorted.map((hit) => hit.dense_score ?? -Infinity));
     return { ...section, hits: sorted, score, top_dense: Number.isFinite(topDense) ? topDense : null };
@@ -335,8 +371,20 @@ function termCoverageFor(hit, terms) {
   return terms.filter((term) => haystack.includes(term.toLowerCase())).length / terms.length;
 }
 
-function coverageFor(topDenseScore, hits, thresholds, termCoverage, cfg) {
+function coverageFor(topDenseScore, hits, thresholds, termCoverage, cfg, rerankScore = null) {
   if (hits.length === 0) return 'zero';
+  if (Number.isFinite(rerankScore)) {
+    if (
+      rerankScore >= (thresholds.rerank_full ?? cfg.tRerankFull) &&
+      topDenseScore >= thresholds.full &&
+      termCoverage >= cfg.minTermCoverage &&
+      hits.length >= 2
+    ) {
+      return 'full';
+    }
+    if (rerankScore >= (thresholds.rerank_partial ?? cfg.tRerankPartial)) return 'partial';
+    return 'zero';
+  }
   if (termCoverage < cfg.minZeroTermCoverage) return 'zero';
   if (topDenseScore == null) return 'partial';
   if (
@@ -356,6 +404,7 @@ export async function searchKnowledge(db, {
   topK = RETRIEVAL_DEFAULTS.topK,
   provider = null,
   config = null,
+  reranker = null,
 } = {}) {
   const started = performance.now();
   const cfg = { ...RETRIEVAL_DEFAULTS, ...(config ?? {}) };
@@ -433,18 +482,38 @@ export async function searchKnowledge(db, {
     lexical = lexicalCandidates(db, { query, nodeScope: null, now, limit: cfg.ftsTop });
   }
 
-  const ranked = fuse(dense, lexical, cfg.rrfK);
+  const fused = fuse(dense, lexical, cfg.rrfK);
+  let ranked = dedupeRanked(fused);
   const topDenseScore = dense.length > 0 ? dense[0].dense_score : null;
   const termCoverage = Math.max(
     0,
     ...ranked.slice(0, 3).map((hit) => termCoverageFor(hit, queryTerms)),
   );
+  let rerankMeta = { enabled: false };
+  if (reranker && ranked.length > 0) {
+    try {
+      const result = await reranker.rerank(query, ranked);
+      const reranked = result?.hits ?? [];
+      const rerankedIds = new Set(reranked.map((hit) => hit.chunk_id));
+      ranked = [...reranked, ...ranked.filter((hit) => !rerankedIds.has(hit.chunk_id))];
+      rerankMeta = { ...(result?.meta ?? {}), enabled: true, degraded: false };
+    } catch (error) {
+      addWarning(warnings, 'RERANK_DEGRADED');
+      rerankMeta = {
+        enabled: true,
+        degraded: true,
+        model: reranker.model ?? null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
   const coverage = coverageFor(
     topDenseScore,
     ranked,
     thresholdConfig,
     termCoverage,
     cfg,
+    rerankMeta.top_score ?? null,
   );
   const { sections: aggregatedSections, hits } = aggregateSections(ranked, {
     sectionTop: cfg.sectionTop,
@@ -488,10 +557,15 @@ export async function searchKnowledge(db, {
       embedding_version: active?.version ?? null,
       node_scope: usedScope,
       requested_node_id: nodeId ?? null,
+      requested_top_k: effectiveTopK,
+      returned_hits: hits.length,
+      rerank: rerankMeta,
       candidates: {
         dense: dense.length,
         lexical: lexical.length,
-        fused: ranked.length,
+        reranked: rerankMeta.candidates_out ?? 0,
+        fused: fused.length,
+        deduped: ranked.length,
       },
       debug_hits: coverage === 'zero' ? hits.slice(0, effectiveTopK) : [],
     },

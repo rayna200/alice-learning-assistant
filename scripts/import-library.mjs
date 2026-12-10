@@ -9,9 +9,14 @@ function arg(name, fallback) {
 const baseDir = resolve(arg('dir', 'F:/football-agent-worktrees/资料库'));
 const server = arg('server', 'http://127.0.0.1:8787').replace(/\/+$/u, '');
 const limit = Number(arg('limit', '0')) || 0;
+const chapterPrefixes = arg('chapter', '')
+  .split(',')
+  .map((value) => value.trim())
+  .filter(Boolean);
 const dryRun = process.argv.includes('--dry-run');
-const supported = new Set(['.md', '.html', '.htm', '.pptx']);
+const supported = new Set(['.md', '.html', '.htm', '.pptx', '.pdf']);
 const timeoutMs = Number(arg('timeout', '600000'));
+const batchSize = Math.max(1, Number(arg('batch-size', '40')) || 40);
 
 async function collectFiles(dir) {
   const result = [];
@@ -31,7 +36,10 @@ const chapterDirs = (await readdir(baseDir, { withFileTypes: true }))
   .filter((entry) => entry.isDirectory())
   .map((entry) => entry.name)
   .sort((a, b) => a.localeCompare(b, 'zh-CN'));
-const selected = limit > 0 ? chapterDirs.slice(0, limit) : chapterDirs;
+const matchingChapters = chapterPrefixes.length > 0
+  ? chapterDirs.filter((name) => chapterPrefixes.some((prefix) => name.startsWith(prefix)))
+  : chapterDirs;
+const selected = limit > 0 ? matchingChapters.slice(0, limit) : matchingChapters;
 
 const uploaded = [];
 let skipped = 0;
@@ -42,27 +50,30 @@ for (const chapter of selected) {
     console.log('SKIP', chapter, '(no supported files)');
     continue;
   }
-  console.log('CHAPTER', chapter, files.map((file) => basename(file)).join(' | '));
+  console.log('CHAPTER', chapter, `(${files.length} files)`);
   if (dryRun) continue;
-  const form = new FormData();
-  for (const file of files) {
-    form.append('files', new Blob([await readFile(file)]), basename(file));
-  }
   const query = `?collection=${encodeURIComponent(chapter)}&source_folder=${encodeURIComponent(chapter)}`;
-  const response = await fetch(`${server}/api/materials${query}`, { method: 'POST', body: form });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    console.log('FAIL', chapter, response.status, body);
-    continue;
-  }
-  for (const material of body.materials ?? []) {
-    if (material.duplicate) {
-      console.log('DUP', material.title, material.id);
+  for (let start = 0; start < files.length; start += batchSize) {
+    const batch = files.slice(start, start + batchSize);
+    const form = new FormData();
+    for (const file of batch) {
+      form.append('files', new Blob([await readFile(file)]), basename(file));
+    }
+    const response = await fetch(`${server}/api/materials${query}`, { method: 'POST', body: form });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      console.log('FAIL', chapter, `files ${start + 1}-${start + batch.length}`, response.status, body);
       continue;
     }
-    uploaded.push({ id: material.id, title: material.title, chapter, status: material.status });
+    for (const material of body.materials ?? []) {
+      if (material.duplicate) {
+        console.log('DUP', material.title, material.id);
+        continue;
+      }
+      uploaded.push({ id: material.id, title: material.title, chapter, status: material.status });
+    }
+    for (const error of body.errors ?? []) console.log('ERROR', chapter, error);
   }
-  for (const error of body.errors ?? []) console.log('ERROR', chapter, error);
 }
 
 console.log('uploaded', uploaded.length, 'chapters', selected.length, 'skipped', skipped);

@@ -15,6 +15,7 @@ type Material = {
   format: string;
   size_bytes: number;
   status: string;
+  role?: string;
   text_chars?: number | null;
   created_at?: string;
   duplicate?: boolean;
@@ -33,6 +34,10 @@ function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatScore(value: number | null | undefined) {
+  return typeof value === 'number' ? value.toFixed(3) : '—';
 }
 
 type Citation = {
@@ -54,6 +59,39 @@ type TraceStep = {
   error?: string;
 };
 
+type RetrievalInfo = {
+  coverage: string;
+  calibrated: boolean;
+  warnings?: string[];
+  meta?: {
+    elapsed_ms?: number;
+    top_dense_score?: number | null;
+    term_coverage?: number;
+    thresholds?: { full?: number; partial?: number };
+    returned_hits?: number;
+    requested_top_k?: number;
+    candidates?: {
+      dense?: number;
+      lexical?: number;
+      reranked?: number;
+      fused?: number;
+      deduped?: number;
+    };
+    rerank?: {
+      enabled?: boolean;
+      model?: string | null;
+      top_n?: number;
+      candidates_in?: number;
+      candidates_out?: number;
+      cached?: number;
+      latency_ms?: number;
+      top_score?: number | null;
+      degraded?: boolean;
+      error?: string;
+    } | null;
+  } | null;
+} | null;
+
 type TurnResult = {
   turn_id: string;
   phase: string;
@@ -62,6 +100,7 @@ type TurnResult = {
   speech: string;
   affect: string;
   citations: Citation[];
+  retrieval?: RetrievalInfo;
   budget: { max_steps: number; steps: number; elapsed_ms: number };
   trace: { steps: TraceStep[] };
   memory: {
@@ -87,7 +126,7 @@ type ChatMessage = {
 
 const INITIAL_MESSAGE: ChatMessage = {
   role: 'assistant',
-  text: '我在。这是 walking skeleton：回合、工具、trace、记忆、计划是真的；md / html / pptx 会走真实 BGE-M3 入库，检索已接 SQLite，引用来自真实 chunk。',
+  text: '我在。这是 walking skeleton：回合、工具、trace、记忆、计划是真的；md / html / pptx / pdf 会走真实 BGE-M3 入库，检索已接 SQLite，引用来自真实 chunk。',
   meta: '爱丽丝 · idle',
 };
 
@@ -99,6 +138,12 @@ const PHASE_LABELS: Record<string, string> = {
   plan: '计划',
   chat: '闲聊',
   command: '命令',
+};
+
+const COVERAGE_LABELS: Record<string, string> = {
+  full: '完整覆盖',
+  partial: '部分覆盖',
+  zero: '未覆盖',
 };
 
 function phaseLabel(phase: string | undefined) {
@@ -132,6 +177,68 @@ function materialStatusLabel(material: Material) {
   return material.status;
 }
 
+const ROLE_LABELS: Record<string, string> = {
+  course: '课程',
+  reference: '参考',
+  artifact: '工件',
+};
+
+function MaterialList({
+  items,
+  manage = false,
+  pendingId = null,
+  onReingest,
+  onRemove,
+}: {
+  items: Material[];
+  manage?: boolean;
+  pendingId?: string | null;
+  onReingest?: (id: string) => void;
+  onRemove?: (id: string) => void;
+}) {
+  return (
+    <ul className={`agent-material-list ${manage ? 'managing' : ''}`}>
+      {items.map((material) => (
+        <li key={material.id}>
+          <span className="agent-material-name" title={material.filename}>
+            {material.title || material.filename}
+          </span>
+          <span
+            className={`agent-status ${material.status}`}
+            title={material.error_message ?? undefined}
+          >
+            {materialStatusLabel(material)}
+          </span>
+          <span className="agent-muted">
+            {material.format.toUpperCase()} · {formatSize(material.size_bytes)}
+            {material.role && material.role !== 'course'
+              ? ` · ${ROLE_LABELS[material.role] ?? material.role}`
+              : ''}
+          </span>
+          {manage && (
+            <span className="agent-material-actions">
+              <button
+                type="button"
+                disabled={pendingId === material.id || material.status === 'pending'}
+                onClick={() => onReingest?.(material.id)}
+              >
+                重试
+              </button>
+              <button
+                type="button"
+                disabled={pendingId === material.id}
+                onClick={() => onRemove?.(material.id)}
+              >
+                删除
+              </button>
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export default function AgentSidebar() {
   const booted = useRef(false);
   const transcriptRef = useRef<HTMLDivElement>(null);
@@ -150,6 +257,12 @@ export default function AgentSidebar() {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
   const [collectionName, setCollectionName] = useState('');
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [libraryQuery, setLibraryQuery] = useState('');
+  const [openCollections, setOpenCollections] = useState<Set<string>>(() => new Set());
+  const [manageMode, setManageMode] = useState(false);
+  const [pendingMaterialId, setPendingMaterialId] = useState<string | null>(null);
+  const [materialActionError, setMaterialActionError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -253,6 +366,37 @@ export default function AgentSidebar() {
     }
   }
 
+  async function reingestMaterialAction(materialId: string) {
+    setMaterialActionError('');
+    setPendingMaterialId(materialId);
+    try {
+      const res = await fetch(`/api/materials/${materialId}/reingest`, { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as { message?: string };
+      if (!res.ok) throw new Error(data.message || `重入库失败 (${res.status})`);
+      await loadMaterials();
+    } catch (error) {
+      setMaterialActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPendingMaterialId(null);
+    }
+  }
+
+  async function removeMaterialAction(materialId: string) {
+    if (!window.confirm('从知识库移除这个文档？之后可以通过后台恢复。')) return;
+    setMaterialActionError('');
+    setPendingMaterialId(materialId);
+    try {
+      const res = await fetch(`/api/materials/${materialId}`, { method: 'DELETE' });
+      const data = (await res.json().catch(() => ({}))) as { message?: string };
+      if (!res.ok) throw new Error(data.message || `删除失败 (${res.status})`);
+      setMaterials((current) => current.filter((material) => material.id !== materialId));
+    } catch (error) {
+      setMaterialActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPendingMaterialId(null);
+    }
+  }
+
   async function send(text: string) {
     if (busy || !unitId || !text.trim()) return;
     setBusy(true);
@@ -314,6 +458,45 @@ export default function AgentSidebar() {
     materialGroups[groupIndex.get(key)!].items.push(material);
   }
 
+  const usedTitles = new Set(
+    citations.map((citation) => citation.material_title).filter(Boolean),
+  );
+  const usedMaterials: Material[] = [];
+  const seenUsed = new Set<string>();
+  for (const material of materials) {
+    if (!usedTitles.has(material.title) || seenUsed.has(material.title)) continue;
+    seenUsed.add(material.title);
+    usedMaterials.push(material);
+  }
+
+  const normalizedQuery = libraryQuery.trim().toLowerCase();
+  const filteredGroups = materialGroups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((material) => {
+        if (!normalizedQuery) return true;
+        return `${material.title} ${material.filename} ${material.collection_title ?? ''}`
+          .toLowerCase()
+          .includes(normalizedQuery);
+      }),
+    }))
+    .filter((group) => group.items.length > 0);
+  const allCollectionsOpen =
+    filteredGroups.length > 0 && filteredGroups.every((group) => openCollections.has(group.id));
+
+  function toggleCollection(id: string) {
+    setOpenCollections((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAllCollections() {
+    setOpenCollections(allCollectionsOpen ? new Set() : new Set(filteredGroups.map((group) => group.id)));
+  }
+
   return (
     <aside className="agent-sidebar">
       <header className="agent-sidebar-head">
@@ -323,7 +506,16 @@ export default function AgentSidebar() {
       </header>
 
       <section className="agent-card agent-dropzone-card">
-        <h3>知识库</h3>
+        <div className="agent-kb-head">
+          <h3>知识库</h3>
+          <button
+            type="button"
+            className="agent-kb-toggle"
+            onClick={() => setLibraryOpen((current) => !current)}
+          >
+            {libraryOpen ? '收起' : `查看全部 ${materials.length}`}
+          </button>
+        </div>
         <input
           className="agent-collection-input"
           value={collectionName}
@@ -350,7 +542,7 @@ export default function AgentSidebar() {
           }}
         >
           <strong>{uploading ? '上传中…' : '把材料拖到这里'}</strong>
-          <span>md / html / pptx 可入库 · PDF 待接</span>
+          <span>md / html / pptx / pdf 可入库（PDF 需文本层）</span>
           <input
             ref={fileInputRef}
             type="file"
@@ -365,34 +557,70 @@ export default function AgentSidebar() {
           />
         </div>
         {uploadError && <p className="agent-error">{uploadError}</p>}
-        {materialGroups.length > 0 && (
-          <div className="agent-collection-list">
-            {materialGroups.map((group) => (
-              <div key={group.id} className="agent-collection">
-                <p className="agent-collection-title">
-                  {group.title}
-                  <span className="agent-muted">{group.items.length} 个文档</span>
-                </p>
-                <ul className="agent-material-list">
-                  {group.items.map((material) => (
-                    <li key={material.id}>
-                      <span className="agent-material-name" title={material.filename}>
-                        {material.title || material.filename}
-                      </span>
-                      <span
-                        className={`agent-status ${material.status}`}
-                        title={material.error_message ?? undefined}
+
+        <div className="agent-used">
+          <p className="agent-collection-title">
+            本次使用
+            <span className="agent-muted">{usedMaterials.length} 个文档</span>
+          </p>
+          {usedMaterials.length > 0 ? (
+            <MaterialList items={usedMaterials} />
+          ) : (
+            <p className="agent-muted">本轮还没有用到材料</p>
+          )}
+        </div>
+
+        {libraryOpen && (
+          <div className="agent-library">
+            <div className="agent-kb-toolbar">
+              <input
+                className="agent-kb-search"
+                value={libraryQuery}
+                onChange={(event) => setLibraryQuery(event.target.value)}
+                placeholder="筛选文档…"
+              />
+              <button type="button" onClick={toggleAllCollections}>
+                {allCollectionsOpen ? '全部收起' : '全部展开'}
+              </button>
+              <button type="button" onClick={() => setManageMode((current) => !current)}>
+                {manageMode ? '完成' : '管理'}
+              </button>
+            </div>
+            {materialActionError && <p className="agent-error">{materialActionError}</p>}
+            {filteredGroups.length === 0 ? (
+              <p className="agent-muted">没有匹配的文档</p>
+            ) : (
+              <div className="agent-collection-list">
+                {filteredGroups.map((group) => {
+                  const expanded = Boolean(normalizedQuery) || openCollections.has(group.id);
+                  return (
+                    <div key={group.id} className="agent-collection">
+                      <button
+                        type="button"
+                        className="agent-collection-toggle"
+                        onClick={() => toggleCollection(group.id)}
+                        aria-expanded={expanded}
                       >
-                        {materialStatusLabel(material)}
-                      </span>
-                      <span className="agent-muted">
-                        {material.format.toUpperCase()} · {formatSize(material.size_bytes)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+                        <span className="agent-collection-name">{group.title}</span>
+                        <span className="agent-muted">{group.items.length} 个文档</span>
+                        <span className="agent-collection-action">
+                          {expanded ? '收起' : '展开'}
+                        </span>
+                      </button>
+                      {expanded && (
+                        <MaterialList
+                          items={group.items}
+                          manage={manageMode}
+                          pendingId={pendingMaterialId}
+                          onReingest={(id) => void reingestMaterialAction(id)}
+                          onRemove={(id) => void removeMaterialAction(id)}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            ))}
+            )}
           </div>
         )}
       </section>
@@ -475,6 +703,58 @@ export default function AgentSidebar() {
                 </div>
               ))
             )}
+          </>
+        )}
+      </section>
+
+      <section className="agent-card">
+        <h3>检索</h3>
+        {!trace?.retrieval ? (
+          <p className="agent-muted">本轮没有触发知识检索</p>
+        ) : (
+          <>
+            <p className="agent-trace-head">
+              <strong>{COVERAGE_LABELS[trace.retrieval.coverage] ?? trace.retrieval.coverage}</strong>
+              {' · '}返回 {trace.retrieval.meta?.returned_hits ?? 0} 条
+              {trace.retrieval.meta?.requested_top_k
+                ? ` / 请求 ${trace.retrieval.meta.requested_top_k}`
+                : ''}
+            </p>
+            <p className="agent-muted">
+              候选 dense {trace.retrieval.meta?.candidates?.dense ?? 0}
+              {' · '}关键词 {trace.retrieval.meta?.candidates?.lexical ?? 0}
+              {' · '}融合 {trace.retrieval.meta?.candidates?.fused ?? 0}
+              {' · '}去重 {trace.retrieval.meta?.candidates?.deduped ?? 0}
+            </p>
+            <p className="agent-muted">
+              top {formatScore(trace.retrieval.meta?.top_dense_score)}
+              {' · '}term {formatScore(trace.retrieval.meta?.term_coverage)}
+              {' · '}
+              {trace.retrieval.calibrated ? '已校准' : '未校准'}
+              {trace.retrieval.meta?.elapsed_ms ? ` · ${trace.retrieval.meta.elapsed_ms}ms` : ''}
+            </p>
+            <p className="agent-muted">
+              重排{' '}
+              {trace.retrieval.meta?.rerank?.enabled
+                ? trace.retrieval.meta.rerank.degraded
+                  ? '降级'
+                  : '开启'
+                : '关闭'}
+              {trace.retrieval.meta?.rerank?.model
+                ? ` · ${trace.retrieval.meta.rerank.model}`
+                : ''}
+              {trace.retrieval.meta?.rerank?.candidates_in != null
+                ? ` · ${trace.retrieval.meta.rerank.candidates_in}→${
+                    trace.retrieval.meta.rerank.candidates_out ?? 0
+                  }`
+                : ''}
+              {trace.retrieval.meta?.rerank?.latency_ms != null
+                ? ` · ${trace.retrieval.meta.rerank.latency_ms}ms`
+                : ''}
+            </p>
+            {trace.retrieval.warnings?.length ? (
+              <p className="agent-muted">warning: {trace.retrieval.warnings.join(' · ')}</p>
+            ) : null}
           </>
         )}
       </section>

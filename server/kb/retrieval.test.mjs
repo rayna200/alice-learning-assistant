@@ -5,7 +5,13 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConversation, createUnit, openDb } from '../db.mjs';
-import { createUploadedMaterial } from './store.mjs';
+import {
+  createUploadedMaterial,
+  listMaterials,
+  restoreMaterial,
+  setMaterialRole,
+  softDeleteMaterial,
+} from './store.mjs';
 import { processNextIngestRun } from './ingest.mjs';
 import { createFakeEmbeddingProvider, vectorToBuffer } from './embed.mjs';
 import {
@@ -15,6 +21,7 @@ import {
 } from './retrieval.mjs';
 import { searchMaterials } from '../tools.mjs';
 import { runTurn } from '../agent.mjs';
+import { route } from '../mock-llm.mjs';
 
 const MD = `# RAG 与知识库
 
@@ -100,6 +107,8 @@ test('dense + FTS + RRF returns current-version hits and section context', async
   assert.ok(result.warnings.includes('MAPPING_ABSENT'));
   assert.equal(result.calibrated, false);
   assert.equal(result.hits[0].chunk_id, target.id);
+  assert.equal(result.meta.returned_hits, result.hits.length);
+  assert.equal(result.meta.requested_top_k, 6);
   assert.ok(result.hits.length >= 2);
   assert.equal(result.hits[0].section_id, target.section_id);
   assert.ok(result.sections.some((section) => section.section_id === target.section_id));
@@ -199,6 +208,105 @@ test('searchMaterials wrapper returns the retrieval result object', async () => 
   assert.ok(['full', 'partial', 'zero'].includes(result.coverage));
 });
 
+test('deleted and artifact materials leave retrieval, restore brings them back', async () => {
+  const db = openDb(':memory:');
+  await seedIngested(db);
+  assert.equal(listMaterials(db).length, 1);
+
+  softDeleteMaterial(db, 'mat_retrieval');
+  assert.equal(listMaterials(db).length, 0);
+  const deleted = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    provider: fixedProvider(),
+  });
+  assert.equal(deleted.coverage, 'zero');
+  assert.equal(deleted.hits.length, 0);
+
+  restoreMaterial(db, 'mat_retrieval');
+  assert.equal(listMaterials(db).length, 1);
+  const restored = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    provider: fixedProvider(),
+  });
+  assert.ok(restored.hits.length > 0);
+
+  setMaterialRole(db, 'mat_retrieval', 'artifact');
+  const artifact = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    provider: fixedProvider(),
+  });
+  assert.equal(artifact.coverage, 'zero');
+  assert.equal(artifact.hits.length, 0);
+});
+
+test('reranker reorders candidates and reports metadata', async () => {
+  const db = openDb(':memory:');
+  await seedIngested(db);
+  const reranker = {
+    model: 'fake-reranker',
+    async rerank(_query, hits) {
+      const ordered = [...hits].reverse().map((hit, index) => ({
+        ...hit,
+        rerank_score: 1 - index / 10,
+        score: 1 - index / 10,
+      }));
+      return {
+        hits: ordered,
+        meta: {
+          enabled: true,
+          model: 'fake-reranker',
+          top_n: 12,
+          candidates_in: hits.length,
+          candidates_out: ordered.length,
+          latency_ms: 1,
+          top_score: ordered[0]?.rerank_score ?? null,
+        },
+      };
+    },
+  };
+  const result = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    provider: fixedProvider(),
+    reranker,
+  });
+  assert.equal(result.meta.rerank.enabled, true);
+  assert.equal(result.meta.rerank.model, 'fake-reranker');
+  assert.ok(result.hits.length > 0);
+  assert.ok(result.hits.every((hit) => typeof hit.rerank_score === 'number'));
+});
+
+test('reranker failure falls back to fused ranking', async () => {
+  const db = openDb(':memory:');
+  await seedIngested(db);
+  const result = await searchKnowledge(db, {
+    query: '为什么 chunk 太大会有问题？',
+    provider: fixedProvider(),
+    reranker: {
+      model: 'broken-reranker',
+      async rerank() {
+        throw new Error('model unavailable');
+      },
+    },
+  });
+  assert.ok(result.warnings.includes('RERANK_DEGRADED'));
+  assert.equal(result.meta.rerank.degraded, true);
+  assert.ok(result.hits.length > 0);
+});
+
+test('route marks how/process questions as knowledge questions', () => {
+  const processQuestion = route('文件级 RAG 的流程是什么？');
+  assert.equal(processQuestion.phase, 'explain');
+  assert.equal(processQuestion.needsKnowledge, true);
+
+  const howQuestion = route('Prompt 工程如何防范注入攻击？');
+  assert.equal(howQuestion.phase, 'explain');
+  assert.equal(howQuestion.needsKnowledge, true);
+
+  const greeting = route('你好');
+  assert.equal(greeting.phase, 'chat');
+  assert.equal(greeting.needsKnowledge, false);
+});
+
 test('agent explain uses SQLite retrieval and never calls search_web', async () => {
   const db = openDb(':memory:');
   const { target } = await seedIngested(db);
@@ -221,7 +329,7 @@ test('agent explain uses SQLite retrieval and never calls search_web', async () 
   assert.ok(result.answer.length > 0);
 });
 
-test('agent explain partial asks user to narrow and drops citations', async () => {
+test('agent explain partial answers covered part and keeps citations', async () => {
   const db = openDb(':memory:');
   await seedIngested(db);
   const conversationId = createConversation(db, { title: 'partial测试' });
@@ -234,9 +342,31 @@ test('agent explain partial asks user to narrow and drops citations', async () =
   });
   assert.equal(result.phase, 'explain');
   assert.equal(result.retrieval.coverage, 'partial');
-  assert.equal(result.citations.length, 0);
-  assert.match(result.answer, /缩小/);
+  assert.ok(result.citations.length > 0);
+  assert.match(result.answer, /只覆盖|一部分/);
+  assert.match(result.answer, /没有展开/);
   assert.ok(!result.trace.steps.some((step) => step.tool === 'search_web'));
+});
+
+test('agent inherits the previous question for follow-up retrieval', async () => {
+  const db = openDb(':memory:');
+  await seedIngested(db);
+  const conversationId = createConversation(db, { title: '追问测试' });
+  const unitId = createUnit(db, { conversationId, nodeId: 'context-and-rag' });
+  await runTurn(db, {
+    unitId,
+    userText: '为什么 chunk 太大会有问题？',
+    embeddingProvider: fixedProvider(),
+  });
+  const result = await runTurn(db, {
+    unitId,
+    userText: '为什么？',
+    embeddingProvider: fixedProvider(),
+  });
+  const search = result.trace.steps.find((step) => step.tool === 'search_materials');
+  assert.ok(search);
+  assert.match(String(search.args.query), /chunk 太大/);
+  assert.equal(result.retrieval.coverage, 'full');
 });
 
 test('agent explain zero says not covered and drops citations', async () => {

@@ -41,7 +41,7 @@ export function listMaterials(db) {
   const rows = db
     .prepare(
       `SELECT m.id, m.kind, m.title, m.filename, m.format, m.size_bytes, m.text_chars,
-              m.status, m.trust_tier, m.error_code, m.error_message, m.created_at, m.updated_at,
+              m.status, m.role, m.trust_tier, m.error_code, m.error_message, m.created_at, m.updated_at,
               col.id AS collection_id, col.title AS collection_title,
               col.source_folder AS collection_source_folder,
               r.id AS ingest_run_id, r.status AS ingest_status, r.stage AS ingest_stage,
@@ -52,6 +52,7 @@ export function listMaterials(db) {
        LEFT JOIN ingest_runs r ON r.id = (
          SELECT id FROM ingest_runs WHERE material_id = m.id ORDER BY created_at DESC LIMIT 1
        )
+       WHERE m.deleted_at IS NULL
        ORDER BY col.title ASC, m.created_at DESC`,
     )
     .all();
@@ -60,6 +61,61 @@ export function listMaterials(db) {
     ingest_progress: row.ingest_progress_json ? safeJson(row.ingest_progress_json, {}) : null,
     ingest_progress_json: undefined,
   }));
+}
+
+export function softDeleteMaterial(db, materialId) {
+  const ts = nowIso();
+  db.prepare(
+    'UPDATE materials SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+  ).run(ts, ts, materialId);
+  return getMaterial(db, materialId);
+}
+
+export function restoreMaterial(db, materialId) {
+  db.prepare('UPDATE materials SET deleted_at = NULL, updated_at = ? WHERE id = ?').run(
+    nowIso(),
+    materialId,
+  );
+  return getMaterial(db, materialId);
+}
+
+export function setMaterialRole(db, materialId, role) {
+  db.prepare('UPDATE materials SET role = ?, updated_at = ? WHERE id = ?').run(
+    role,
+    nowIso(),
+    materialId,
+  );
+  return getMaterial(db, materialId);
+}
+
+export function reingestMaterial(db, materialId) {
+  const material = getMaterial(db, materialId);
+  if (!material) throw new Error('MATERIAL_NOT_FOUND');
+  if (material.deleted_at) throw new Error('MATERIAL_DELETED');
+  const snapshot = db
+    .prepare(
+      `SELECT id FROM snapshots
+       WHERE material_id = ? AND is_current = 1
+       ORDER BY version_no DESC LIMIT 1`,
+    )
+    .get(materialId);
+  if (!snapshot) throw new Error('SNAPSHOT_NOT_FOUND');
+  const previous = db
+    .prepare('SELECT id FROM ingest_runs WHERE material_id = ? ORDER BY created_at DESC LIMIT 1')
+    .get(materialId);
+  if (material.status === 'failed') {
+    db.prepare(
+      `UPDATE materials
+       SET status = 'pending', error_code = NULL, error_message = NULL, updated_at = ?
+       WHERE id = ?`,
+    ).run(nowIso(), materialId);
+  }
+  return createIngestRun(db, {
+    materialId,
+    snapshotId: snapshot.id,
+    kind: 'reingest',
+    retryOf: previous?.id ?? null,
+  });
 }
 
 export function findOrCreateCollection(db, { title, sourceFolder = null }) {
@@ -142,7 +198,7 @@ export function createUploadedMaterial(db, {
        VALUES (?, ?, ?, ?, NULL, NULL, 1, NULL, 1, NULL, NULL, NULL, ?, 'utf-8', NULL, ?, ?)`,
     ).run(snapshotId, id, contentHash, contentHash, mimeFor(normalizedFormat), ts, ts);
 
-    const supported = ['md', 'html', 'txt', 'pptx'].includes(normalizedFormat);
+    const supported = ['md', 'html', 'txt', 'pptx', 'pdf'].includes(normalizedFormat);
     const run = supported
       ? createIngestRun(db, { materialId: id, snapshotId, kind: 'initial' })
       : null;
@@ -306,7 +362,7 @@ export function getLibraryTree(db) {
     .prepare('SELECT * FROM collections ORDER BY title ASC, created_at ASC')
     .all();
   const documentsStmt = db.prepare(
-    `SELECT m.id, m.title, m.filename, m.format, m.status, m.size_bytes, m.text_chars,
+    `SELECT m.id, m.title, m.filename, m.format, m.status, m.role, m.size_bytes, m.text_chars,
             m.error_message, m.created_at,
             (SELECT COUNT(*) FROM chapters ch
              JOIN document_versions dv ON dv.id = ch.document_version_id
@@ -321,7 +377,7 @@ export function getLibraryTree(db) {
              JOIN document_versions dv ON dv.id = ch.document_version_id
              WHERE ch.material_id = m.id AND dv.is_current = 1) AS chunk_count
      FROM materials m
-     WHERE m.collection_id = ?
+     WHERE m.collection_id = ? AND m.deleted_at IS NULL
      ORDER BY m.created_at ASC`,
   );
   const result = collections.map((collection) => ({
@@ -330,8 +386,10 @@ export function getLibraryTree(db) {
   }));
   const ungrouped = db
     .prepare(
-      `SELECT m.id, m.title, m.filename, m.format, m.status, m.size_bytes, m.created_at
-       FROM materials m WHERE m.collection_id IS NULL ORDER BY m.created_at ASC`,
+      `SELECT m.id, m.title, m.filename, m.format, m.status, m.role, m.size_bytes, m.created_at
+       FROM materials m
+       WHERE m.collection_id IS NULL AND m.deleted_at IS NULL
+       ORDER BY m.created_at ASC`,
     )
     .all();
   if (ungrouped.length > 0) {

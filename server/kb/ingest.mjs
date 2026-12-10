@@ -50,7 +50,7 @@ export async function processIngestRun(db, run, provider) {
   try {
     const material = db.prepare('SELECT * FROM materials WHERE id = ?').get(run.material_id);
     if (!material) throw kbError('MATERIAL_NOT_FOUND');
-    if (!['md', 'html', 'txt', 'pptx'].includes(material.format)) {
+    if (!['md', 'html', 'txt', 'pptx', 'pdf'].includes(material.format)) {
       throw kbError('FORMAT_NOT_IMPLEMENTED', `format ${material.format}`);
     }
     const snapshot = getSnapshot(db, material.id);

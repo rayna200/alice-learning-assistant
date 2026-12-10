@@ -328,6 +328,110 @@ body {
   white-space: nowrap;
 }
 
+.agent-kb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.agent-kb-head h3 {
+  margin: 0;
+}
+
+.agent-kb-toggle,
+.agent-kb-toolbar button {
+  flex: none;
+  padding: 3px 8px;
+  border: 1px solid #e4dccf;
+  border-radius: 999px;
+  background: #faf7f1;
+  color: #6b5e4f;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.agent-kb-toggle:hover,
+.agent-kb-toolbar button:hover {
+  background: #f0e9df;
+}
+
+.agent-used {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #e4dccf;
+}
+
+.agent-library {
+  margin-top: 10px;
+}
+
+.agent-kb-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.agent-kb-search {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid #e4dccf;
+  border-radius: 8px;
+  background: #fff;
+  color: #2a2520;
+  font: inherit;
+  font-size: 11px;
+}
+
+.agent-collection-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  border: 0;
+  border-top: 1px dashed #e4dccf;
+  background: transparent;
+  color: #6b5e4f;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-collection:first-child .agent-collection-toggle {
+  border-top: 0;
+}
+
+.agent-collection-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.agent-collection-toggle .agent-muted {
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.agent-collection-action {
+  color: #8a7d6e;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.agent-library .agent-material-list {
+  margin-top: 2px;
+  padding-bottom: 4px;
+}
+
 .agent-dropzone {
   display: flex;
   flex-direction: column;
@@ -395,6 +499,35 @@ body {
 .agent-material-list li:first-child {
   border-top: 0;
   padding-top: 0;
+}
+
+.agent-material-list.managing li {
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+}
+
+.agent-material-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.agent-material-actions button {
+  padding: 2px 6px;
+  border: 1px solid #e4dccf;
+  border-radius: 999px;
+  background: #faf7f1;
+  color: #6b5e4f;
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.agent-material-actions button:hover {
+  background: #f0e9df;
+}
+
+.agent-material-actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .agent-material-name {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-export const KB_SCHEMA_VERSION = 2;
+export const KB_SCHEMA_VERSION = 3;
 
 function materialsTableSql(name = 'materials') {
   return `CREATE TABLE IF NOT EXISTS ${name} (
@@ -19,6 +19,7 @@ function materialsTableSql(name = 'materials') {
     'pending','ready','failed',
     'candidate','active','expired','rejected'
   )),
+  role TEXT NOT NULL DEFAULT 'course' CHECK (role IN ('course','reference','artifact')),
   trust_tier TEXT NOT NULL DEFAULT 'T0' CHECK (trust_tier IN ('T0','T1','T2','T3')),
   published_at TEXT,
   fetched_at TEXT,
@@ -30,6 +31,7 @@ function materialsTableSql(name = 'materials') {
   review_note TEXT,
   error_code TEXT,
   error_message TEXT,
+  deleted_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   CHECK (
@@ -647,6 +649,19 @@ function backfillCollections(db) {
   }
 }
 
+function ensureMaterialColumns(db) {
+  if (!tableExists(db, 'materials')) return;
+  const columns = new Set(columnNames(db, 'materials'));
+  if (!columns.has('role')) {
+    db.exec(
+      "ALTER TABLE materials ADD COLUMN role TEXT NOT NULL DEFAULT 'course' CHECK (role IN ('course','reference','artifact'));",
+    );
+  }
+  if (!columns.has('deleted_at')) {
+    db.exec('ALTER TABLE materials ADD COLUMN deleted_at TEXT;');
+  }
+}
+
 export function migrateKb(db) {
   const hasOldMaterials = tableExists(db, 'materials');
   if (hasOldMaterials) {
@@ -658,6 +673,7 @@ export function migrateKb(db) {
   db.exec(KB_SCHEMA);
   migrateMaterialsV2(db);
   db.exec(KB_SCHEMA);
+  ensureMaterialColumns(db);
   backfillCollections(db);
   db.exec('CREATE INDEX IF NOT EXISTS ix_materials_collection ON materials(collection_id);');
   db.prepare('INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)').run(

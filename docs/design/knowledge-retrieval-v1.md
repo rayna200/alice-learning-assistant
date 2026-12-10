@@ -1,31 +1,35 @@
 # 知识检索设计 v1（Knowledge Retrieval v1）
 
 Date: 2026-12-09
-Status: **v1 已实现（2026-12-09；coverage 待校准）**
+Status: **v1.3 已实现（2026-12-10；coverage 待校准）**
 Scope: SQLite 索引 → 回答依据：查询、候选、排序、覆盖率、引用、上下文。
-Not in scope: 内容解析/切块/入库（见 `knowledge-ingestion-v1.md`）；回答生成、TTS、UI。
+Not in scope: 内容解析/切块/入库（见 `knowledge-ingestion-v1.md`）；完整回答生成、TTS、UI 设计（侧边栏只做最小检索诊断）。
 Related: `docs/design/current-v3.md`（INV-3/INV-9）、`docs/design/knowledge-ingestion-v1.md`（L0-L5、三级视图）、`server/kb/`（已实现 md 入库）。
 
-> 一句话：`search_materials` 从 fixtures 切到 SQLite 当前版本，用 **dense + FTS + RRF** 找回真实 chunk，展开 section 作为上下文，用真实引用回答；材料没讲就明确说没讲。
+> 一句话：`search_materials` 从 fixtures 切到 SQLite 当前版本，用 **dense + FTS + RRF + 本地 cross-encoder rerank** 找回真实 chunk，展开 section 作为上下文，用真实引用回答；材料没讲就明确说没讲。
 
 ## 0. v1 范围（先看这张表）
 
 | 能力 | v1 | 说明 |
 |---|---|---|
 | SQLite 当前版本检索 | ✅ | 只读 `document_versions.is_current=1`、`materials.status='ready'`、`sections.status='active'` |
+| 检索触发与教学阶段解耦 | ✅ v1.2 | knowledge 问题在 explain/chat/check 均可触发；phase 只决定回答风格 |
+| 追问继承 | ✅ v1.2 | 追问用“上一轮用户问题 + 当前追问”检索，不拼助手回答 |
 | child-first（chunk 召回） | ✅ | 默认模式 |
 | section 展开 | ✅ | chunk → section 父块，引用到节 |
 | dense + FTS5 + RRF | ✅ | bge-m3 cosine + 词法 bigram，RRF(k=60) |
 | 覆盖率门 | ✅（临时阈值） | 返回 `RETRIEVAL_UNCALIBRATED` warning；5/5/5 校准后续 |
+| partial 回答 | ✅ v1.2 | 回答已覆盖部分 + 明确缺口 + 引用 |
 | 真实引用 | ✅ | 只来自本轮命中，quote 是原文子串 |
-| `node_id` fallback | ✅ | 无有效映射 → 全库 + `MAPPING_ABSENT` |
+| 检索诊断 | ✅ v1.2 | 返回 `returned_hits/requested_top_k/candidates/top_dense_score`，侧边栏可见 |
+| `node_id` fallback | ✅（API） | 无有效映射 → 全库 + `MAPPING_ABSENT`；v1.3 agent 暂不传 node_id，直接全库检索 |
 | 移除 web fixtures 兜底 | ✅ | explain/check 不再调 `search_web` |
-| rerank | ❌ 后续 | 先测 dense+FTS 的真实召回 |
+| rerank | ✅ v1.3 | 本地 BGE reranker int8 ONNX，top 8 × 128 tokens；失败回退 RRF |
 | section-first / chapter-first | ❌ 后续 | 三级向量已存，检索模式下一刀再开 |
 | 节点映射生成/复核 | ❌ 后续 | `node_mappings` 目前为空 |
 | 热点 / PDF / 联网 | ❌ 后续 | 入库侧也尚未接 |
 
-**实现状态（2026-12-10）**：`search_materials` 已切到 SQLite；dense + FTS5 + RRF、child-first + section 展开、coverage、引用、node fallback、移除 web 兜底均已实现。v1.1 增加“章=collection，可含多个 md/html/pptx 文档”，检索命中带 `collection_title + material_title`。`npm test` 15/15；真实 bge-m3 评测见 §13.2。coverage 阈值仍是临时值，未宣称 calibrated。
+**实现状态（2026-12-10）**：`search_materials` 已切到 SQLite；dense + FTS5 + RRF、child-first + section 展开、coverage、引用、node fallback、移除 web 兜底均已实现。v1.1 增加“章=collection，可含多个 md/html/pptx 文档”，检索命中带 `collection_title + material_title`；v1.2 增加知识问题检索触发解耦、追问继承、partial 回答和检索诊断；v1.3 增加本地 `bge-reranker-v2-m3` int8 ONNX rerank（top 8、128 tokens、8 threads、懒加载、失败回退）。`npm test` 19/19；真实 bge-m3/rerank 实测见 §13.2。coverage 阈值仍是临时值，未宣称 calibrated。
 
 ## 1. 目标与边界
 
@@ -61,7 +65,8 @@ Related: `docs/design/current-v3.md`（INV-3/INV-9）、`docs/design/knowledge-i
 - 只读 `material_status='ready'`（base）、`section_status='active'`；
 - 只读 active `embedding_version`（`index_state`）；
 - 热点/过期材料不参与 v1；
-- `node_mappings` 无有效映射时走全库 fallback，带 `MAPPING_ABSENT` warning。
+- `node_mappings` 无有效映射时走全库 fallback，带 `MAPPING_ABSENT` warning；
+- v1.3 的 `runTurn` 暂不传 `node_id`，直接全库检索；节点映射完成后再恢复范围检索。
 
 ## 3. 检索总管线
 
@@ -98,8 +103,8 @@ flowchart TD
 ## 4. 查询理解
 
 1. 规范化：去多余空白、统一全半角、保留数字/英文术语。
-2. 追问：`query = 上一轮用户问题 + 上一轮助手回答 + 当前追问`；继承上一轮 chunks。
-3. "为什么？"必须继承，不按字面检索"为什么"。
+2. 追问：`query = 上一轮用户问题 + 当前追问`；不拼助手回答，避免把生成内容当成材料。
+3. "为什么？"必须继承，不按字面检索"为什么"；以开头词（为什么/那/它/继续/具体等）判定追问。
 4. 主题切换（"换个话题"）不继承，重新检索。
 5. `node_id`：有有效映射才做节点范围；否则全库 + `MAPPING_ABSENT`。
 6. 关键词：中文 bigram + 英文/数字 token（复用入库的 `buildTerms`）。
@@ -139,12 +144,14 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 
 ## 6. 排序、聚合与去重
 
-- v1 **不做 rerank**；用 RRF + 简单权重。
+- RRF 负责召回融合；v1.3 对 RRF + 去重后的 **top 8** 做本地 cross-encoder rerank，再进入 section 聚合。
+- rerank 输入 = `query + heading_path + chunk.text`，截到 128 tokens；batch 4，8 线程，结果按 query+chunk 缓存。
+- rerank 只改排序，不改 coverage：coverage 仍用 rerank 前的 dense top1 和 term coverage，等 5/5/5 校准后再决定是否接入 rerank 分数。
 - 权重：base +0.10；热点 v1 不参与；发布时间/expiry 只做过滤。
 - child 按 `section_id` 聚合：
   - section 分数 = max(child 分数) + 0.1 × mean(top 2 child 分数)；
   - 选 top 3-4 sections；每节最多 2 个 chunk；
-  - 同节重复内容去重；跨节用 MMR（λ=0.6，可选；v1 默认简单去重）。
+  - 同节重复内容去重；跨文档先按规范化文本去重（完全重复 + 长文本包含关系，v1.2），避免同一份笔记的副本占满 section 槽位；v1 不做 MMR。
 - `chapter_vector`/`parent_vector` 已存，但 v1 不用于排序；留给后续 section-first/chapter-first。
 
 ## 7. 展开与上下文
@@ -178,7 +185,7 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 | 判定 | 条件 | 行为 |
 |---|---|---|
 | full | top1 dense ≥ `t_full`，且至少 2 个相关命中（或 1 个高置信 + 父块足够） | 回答 + 引用 |
-| partial | `t_partial` ≤ top1 < `t_full` | 请用户缩小问题，不假装拆开 |
+| partial | `t_partial` ≤ top1 < `t_full` | 回答已覆盖部分 + 明确“其余部分没展开” + 引用 |
 | zero | top1 < `t_partial` | "这份资料没讲" + 通用知识（标注）/ 换材料 |
 
 ### 8.3 无 web
@@ -197,6 +204,7 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 
 - 只来自本轮实际命中；模型不能自己生成 chunk_id/quote。
 - `quote` 是 chunk 原文子串；超长截到 120 字符，优先句末。
+- 引用与回答同源（v1.2）：回答选中哪几个 hit，引用就从哪几个 hit 生成，不再单独按 RRF 顺序取。
 - 选 top 1-3 个不同 section；优先 base。
 - 校验：chunk 存在、active、在本轮 `retrieved_chunk_ids` 中、quote 匹配；失败 → 丢弃 + `CITATION_INVALID`。
 - 形状：
@@ -227,10 +235,12 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 | dense cosine | ≤20ms | 1-2k chunks，精确 cosine |
 | FTS5 | ≤10ms | 词法 bigram |
 | RRF/聚合 | ≤5ms | 内存 |
-| 总计 | ≤150ms | 无 rerank |
+| rerank（top 8 / 128 tokens） | ≤1.5s | 本机实测约 0.9–1.2s（8 threads；命中缓存时 0ms） |
+| 总计 | ≤2.5s | 本机实测约 1.2–1.7s 热查询；首次冷启动约 2.2s |
 
 - 工具总预算 500ms；嵌入不可用时词法兜底。
 - Ollama 默认 `keep_alive=5m`；空闲后首查重新加载（冷启动 ≈2.9s），运行时设 `OLLAMA_KEEP_ALIVE=30m` 或启动 warmup。
+- Reranker 模型缓存在 `data/models`（已 gitignore），首次下载约 544MB；直连 HuggingFace 不通时用 `HF_ENDPOINT=https://hf-mirror.com/`。
 - 1-2k chunks 精确 cosine 可行；>5k 或 p50 >50ms 再评估 sqlite-vec。
 
 ## 12. 降级
@@ -241,6 +251,7 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 | 未校准 | 返回结果 + `RETRIEVAL_UNCALIBRATED` |
 | 索引为空 | "还没有可检索的材料" |
 | node 无映射 | 全库 + `MAPPING_ABSENT` |
+| rerank 不可用 | 回退 RRF 排序 + `RERANK_DEGRADED` |
 | 引用校验失败 | 丢弃引用 + `CITATION_INVALID` |
 | 版本切换中 | 只读 current + ready；旧版本不参与 |
 
@@ -275,6 +286,22 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 - 材料内 full 2/5、partial 3/5；材料外 zero 3/5、partial 2/5。
 - 结论：**不会把材料外问题判成 full**，但覆盖率区分仍不足；下一步需要 reranker 或真实 5/5/5 校准，不能声称“成熟检索”。
 
+**v1.2 检索通路（2026-12-10，17 章 / 215 文档 / 3,664 chunk）**
+
+- 知识问题与教学阶段解耦：`needsKnowledge` 命中后，explain/chat/check 都能触发检索；`phase` 只影响回答风格。
+- 追问继承上一轮用户问题，不拼接助手回答。
+- partial 改为回答已覆盖部分 + 明确缺口 + 引用；回答由 top 2 section 抽取归纳，不依赖 LLM。
+- 真实语料抽查 5 个问题全部 `full`；检索 p50 约 **271ms**（无 rerank）。
+- `npm test` **17/17**；仍未写入 5/5/5 校准，不能宣称 calibrated。
+
+**v1.3 rerank（2026-12-10）**
+
+- 模型：`onnx-community/bge-reranker-v2-m3-ONNX`，int8，约 544MB；Node `@huggingface/transformers` + ONNX Runtime CPU。
+- 本机配置：top 8、128 tokens、batch 4、8 threads；模型加载约 2.1s。
+- 真实查询 rerank 约 **0.9–1.2s**；总检索 **1.2–1.7s**（热查询）；命中缓存时 rerank 0ms。
+- top 12 × 256 tokens 在本机约 5–6s，已实测后降为 top 8 × 128；不采用。
+- `npm test` **19/19**；rerank 只改排序，coverage 仍未校准。
+
 ### 13.3 验收（v1）
 
 | ID | 验收 | 通过标准 |
@@ -291,9 +318,9 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 
 > 代码与单测已完成；RE-AC-9 的“真实校准”仍是后续任务，v1 只保证 warning 与安全分支。
 
-## 14. 后续（不在 v1）
+## 14. 后续（不在 v1.3）
 
-1. rerank（cross-encoder / LLM）与消融。
+1. rerank 消融与阈值校准（当前只用于排序，不参与 coverage）。
 2. section-first / chapter-first 检索（三级向量已存）。
 3. 节点映射生成 + 复核队列。
 4. 5/5/5 真实校准、阈值版本化。
@@ -305,7 +332,7 @@ rrf_score(d) = Σ 1 / (k + rank_i(d)), k = 60
 
 - Anthropic, *Contextual Retrieval*：上下文增强 + Contextual BM25 + rerank 的失败率数据。
 - *Beyond Chunk-Then-Embed*（SIGIR 2026, arXiv:2602.16974）：结构切分 vs 语义/LLM 切分、晚切块的混合结论。
-- DocInsights 2026：RRF/rerank 的跨数据集实证；rerank 是最稳定的增益，但本机 CPU 延迟未验证，故 v1 不做。
+- DocInsights 2026：RRF/rerank 的跨数据集实证；rerank 是最稳定的增益。本机已验证 top 8 × 128 tokens 的 CPU 延迟，v1.3 已启用。
 - DocuSearch（arXiv:2609.01617）：parent-child + dense/BM25 + RRF + rerank 生产案例。
 - 华为云：父子块 + 混合检索 + RRF(k=60) 的中文实践。
 - 本机实测（2026-12-09）：bge-m3 短 query p50 87ms；486 字 chunk ≈1.4s；4/8 条 batch ≈1s/chunk。

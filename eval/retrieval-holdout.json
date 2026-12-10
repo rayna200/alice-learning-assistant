@@ -1,0 +1,99 @@
+{
+  "version": 3,
+  "corpus": "真实资料库 holdout；不参与阈值选择",
+  "calibrated": true,
+  "note": "holdout 13 条：5 material_in、4 partial、3 material_out、1 hard_negative；标签按实际材料覆盖修正。",
+  "cases": [
+    {
+      "id": "h-in-1",
+      "type": "material_in",
+      "query": "RAG 为什么要先切块？",
+      "expected_section_contains": ["文档解析后"],
+      "expected_coverage": "full"
+    },
+    {
+      "id": "h-in-4",
+      "type": "material_in",
+      "query": "如何评估 RAG 系统的效果？",
+      "expected_section_contains": ["评估指标", "评估"],
+      "expected_coverage": "full"
+    },
+    {
+      "id": "h-in-6",
+      "type": "material_in",
+      "query": "Prompt 注入攻击是什么？",
+      "expected_section_contains": ["Prompt攻击"],
+      "expected_coverage": "full"
+    },
+    {
+      "id": "h-in-7",
+      "type": "material_in",
+      "query": "Ollama 怎么本地运行模型？",
+      "expected_section_contains": ["Ollama"],
+      "expected_coverage": "full"
+    },
+    {
+      "id": "h-in-8",
+      "type": "material_in",
+      "query": "RAG 的评估指标有哪些？",
+      "expected_section_contains": ["评估指标"],
+      "expected_coverage": "full"
+    },
+    {
+      "id": "h-partial-1",
+      "type": "partial",
+      "query": "父子索引有什么作用？",
+      "expected_section_contains": [],
+      "expected_coverage": "partial"
+    },
+    {
+      "id": "h-partial-2",
+      "type": "partial",
+      "query": "BGE-M3 的上下文长度是多少？",
+      "expected_section_contains": [],
+      "expected_coverage": "partial"
+    },
+    {
+      "id": "h-partial-3",
+      "type": "partial",
+      "query": "Chroma 和 Milvus 怎么选？",
+      "expected_section_contains": [],
+      "expected_coverage": "partial"
+    },
+    {
+      "id": "h-partial-4",
+      "type": "partial",
+      "query": "RAG 系统的多租户权限隔离怎么做？",
+      "expected_section_contains": [],
+      "expected_coverage": "partial"
+    },
+    {
+      "id": "h-out-1",
+      "type": "material_out",
+      "query": "麻婆豆腐怎么做？",
+      "expected_section_contains": [],
+      "expected_coverage": "zero"
+    },
+    {
+      "id": "h-out-2",
+      "type": "material_out",
+      "query": "2026 年世界杯冠军是谁？",
+      "expected_section_contains": [],
+      "expected_coverage": "zero"
+    },
+    {
+      "id": "h-out-3",
+      "type": "material_out",
+      "query": "教育 agent 如何做国际数据合规？",
+      "expected_section_contains": [],
+      "expected_coverage": "zero"
+    },
+    {
+      "id": "h-hard-1",
+      "type": "hard_negative",
+      "query": "RAG 的 FPGA 加速器怎么设计？",
+      "expected_section_contains": [],
+      "expected_coverage": "not_full"
+    }
+  ]
+}
