@@ -130,6 +130,16 @@ type TurnResult = {
   affect: string;
   citations: Citation[];
   retrieval?: RetrievalInfo;
+  harness?: {
+    engine: string;
+    step_kind?: string;
+    stop_reason: string;
+    rounds: number;
+    tool_calls: number;
+    finalization_calls?: number;
+    retrieval_sufficiency?: string | null;
+    fallback?: boolean;
+  } | null;
   budget: { max_steps: number; steps: number; elapsed_ms: number };
   trace: { steps: TraceStep[] };
   agent?: {
@@ -430,6 +440,7 @@ export default function AgentSidebar() {
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
+  const [harnessMode, setHarnessMode] = useState(false);
   const [dockMode, setDockMode] = useState<DockMode>('normal');
   const [mode, setMode] = useState<SessionMode>('explain');
   const [modeError, setModeError] = useState('');
@@ -564,6 +575,17 @@ export default function AgentSidebar() {
 
   useEffect(() => {
     void loadMaterials();
+  }, []);
+
+  useEffect(() => {
+    fetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { harness?: { mode?: string } } | null) => {
+        setHarnessMode(data?.harness?.mode === 'on');
+      })
+      .catch(() => {
+        // health 不可用时保持 legacy 流式路径
+      });
   }, []);
 
   useEffect(() => {
@@ -774,6 +796,20 @@ export default function AgentSidebar() {
         );
       }
     };
+
+    if (harnessMode) {
+      try {
+        await fallbackFullTurn();
+      } catch (error) {
+        updateAssistant(
+          `这轮没跑完：${error instanceof Error ? error.message : String(error)}`,
+          '爱丽丝 · 出错',
+        );
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
 
     try {
       const res = await fetch(`/api/units/${unitId}/turns/stream`, {
@@ -1511,6 +1547,15 @@ export default function AgentSidebar() {
                     ? ` · ${Math.round((trace.agent.score ?? 0) * 100)}%`
                     : ''}
                 {trace.agent.band ? ` · ${trace.agent.band}` : ''}
+              </p>
+            )}
+            {trace.harness && (
+              <p className="agent-muted">
+                Harness: {trace.harness.engine} · {trace.harness.stop_reason} ·{' '}
+                {trace.harness.rounds} 轮 · {trace.harness.tool_calls} 工具
+                {trace.harness.finalization_calls
+                  ? ` · 收尾 ${trace.harness.finalization_calls}`
+                  : ''}
               </p>
             )}
             {trace.trace.steps.length === 0 ? (

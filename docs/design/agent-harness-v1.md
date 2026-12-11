@@ -289,7 +289,9 @@ Workcard 是程序生成的、只描述**当前步骤**的 JSON。模型不看�
 | `quiz_feedback` | — | 无 | 程序组装；补讲检索由程序发起 |
 | `plan` / `review` | 程序注入计划/记忆摘要 | 无 | 不跑 harness |
 
-**注意**：`check` 不再“检索了但不用”。它的目标是用材料对照用户复述；如果材料没覆盖，也要明确说没讲。是否把 `check` 纳入 v1 harness，是一个开放问题（见 §12）。
+**注意**：`check` 不再“检索了但不用”。它的目标是用材料对照用户复述；如果材料没覆盖，也要明确说没讲。`check` 已确认纳入 v1 harness（§12.2）。
+
+**chat 的升级规则**：如果路由落到 `chat`，但输入包含材料引用词（材料/资料/笔记/课件/章节/那一节/展开/细节/RAG/检索/知识库），程序把 step.kind 提升为 `teach`，允许检索；纯闲聊仍是 `chat`，不检索。
 
 ### 4.4 Workcard 的记录
 
@@ -385,8 +387,9 @@ program.buildWorkcard()
 
 | 限制 | 默认值 | 作用 |
 |---|---:|---|
-| 每回合工具调用 | 3 次 | 防止反复查 |
-| 每回合模型轮次 | 3 轮 | 初始 + 2 次工具结果回填 |
+| 每回合工具调用 | 3 次 | 防止反复查；只算模型可见检索工具 |
+| 每回合工具决策轮次 | 3 轮 | 初始 + 2 次工具结果回填 |
+| 收尾/修复调用 | 最多 2 次 | finalization + JSON/引用修复；不计入 3 次工具预算，单独计数 |
 | `search_materials` 超时 | 8s | RAG 约 2-3s，留余量 |
 | `read_section` 超时 | 3s | 单节读取 |
 | 回合总 deadline | 25s | 包含模型 + 工具 |
@@ -541,6 +544,7 @@ program.buildWorkcard()
     "stop_reason": "model_final",
     "rounds": 2,
     "tool_calls": 2,
+    "finalization_calls": 0,
     "retrieval_sufficiency": "full",
     "fallback": null
   }

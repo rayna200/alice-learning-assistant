@@ -38,6 +38,7 @@ docs/
 ├── adr/
 │   └── 0001-defer-external-supplement.md ← 外部补充链路延期记录
 └── handoff/
+    ├── 2026-12-11-harness-v1-implementation.md ← harness v1 实现/验证/边界
     ├── 2026-12-10-rag-v3-merge-result.md  ← RAG v3 合并结果/验证/回滚
     ├── 2026-12-10-rag-v3-merge-handoff.md ← 合并前交接（历史）
     ├── 2026-12-10-rag-v3-archive.md       ← RAG v3 归档
@@ -70,6 +71,7 @@ docs/
 | `review/2026-12-05-independent-checklist-v2.md` | 独立复审核对清单：C1-C2 / H1-H16 / M1-M5 / L1-L3 | 已全部 resolved |
 | `review/2026-12-05-adversarial-review.md` | 早期设计的对抗评审：修了什么、没修什么 | 历史记录 |
 | `test/test-plan-v2.6.md` | 测试计划：输入 → 预期 → 断言，含 fixtures | v2.6；PTT 专属用例在 v3 中退役 |
+| `handoff/2026-12-11-harness-v1-implementation.md` | harness v1 实现：Workcard、工具 registry、bounded loop、验证、边界 | 2026-12-11 |
 | `handoff/2026-12-10-rag-v3-merge-result.md` | RAG v3 合并结果：统一 DB、代码整合、修正、验证、限制、回滚 | 2026-12-10 |
 | `handoff/2026-12-10-rag-v3-merge-handoff.md` | 合并前交接：源状态、数据归属、步骤 | 历史（已完成） |
 | `handoff/2026-12-09-knowledge-base-handoff.md` | 旧知识库交接：上传入口、未完成解析/检索 | 历史（被 RAG v3 取代） |

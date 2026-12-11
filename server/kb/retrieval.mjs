@@ -571,3 +571,62 @@ export async function searchKnowledge(db, {
     },
   };
 }
+
+export function readSection(db, sectionId, { maxChars = 4000 } = {}) {
+  if (!sectionId || typeof sectionId !== 'string') return null;
+  const row = db
+    .prepare(
+      `SELECT s.id AS section_id, s.title AS section_title, s.heading_path,
+              s.char_start, s.char_end, s.page_start, s.page_end, s.token_count,
+              s.status AS section_status,
+              ch.id AS chapter_id, ch.title AS chapter_title,
+              m.id AS material_id, m.title AS material_title,
+              m.status AS material_status, m.role, m.deleted_at,
+              dv.id AS document_version_id, dv.is_current,
+              dv.status AS version_status, dv.normalized_text
+       FROM sections s
+       JOIN chapters ch ON ch.id = s.chapter_id
+       JOIN materials m ON m.id = ch.material_id
+       JOIN document_versions dv ON dv.id = s.document_version_id
+       WHERE s.id = ?`,
+    )
+    .get(sectionId);
+  if (!row) return null;
+  if (row.section_status !== 'active' || row.is_current !== 1) return null;
+  if (row.version_status !== 'ready' || row.material_status !== 'ready') return null;
+  if (row.role === 'artifact' || row.deleted_at) return null;
+
+  const fullText = row.normalized_text.slice(row.char_start, row.char_end);
+  const truncated = fullText.length > maxChars;
+  const chunks = db
+    .prepare(
+      `SELECT id AS chunk_id, ordinal, text, page_start, page_end,
+              char_start, char_end, token_count
+       FROM chunks WHERE section_id = ? ORDER BY ordinal ASC`,
+    )
+    .all(sectionId);
+
+  return {
+    section_id: row.section_id,
+    document_version_id: row.document_version_id,
+    material_id: row.material_id,
+    material_title: row.material_title,
+    chapter_id: row.chapter_id,
+    chapter: row.chapter_title,
+    section: row.section_title,
+    heading_path: row.heading_path,
+    page: row.page_start ?? null,
+    text: truncated ? fullText.slice(0, maxChars) : fullText,
+    truncated,
+    token_count: row.token_count,
+    chunks: chunks.map((chunk) => ({
+      chunk_id: chunk.chunk_id,
+      ordinal: chunk.ordinal,
+      text: chunk.text,
+      page: chunk.page_start ?? null,
+      char_start: chunk.char_start,
+      char_end: chunk.char_end,
+      token_count: chunk.token_count,
+    })),
+  };
+}

@@ -16,6 +16,9 @@ import { compose as composeMock, affectFor, preface, route } from './mock-llm.mj
 import { mimoEnabled, mimoCompose, mimoComposeStream } from './providers/mimo.mjs';
 import { ollamaChatEnabled, ollamaCompose } from './providers/ollama-chat.mjs';
 import { buildCitations } from './kb/retrieval.mjs';
+import { getHarnessConfig, harnessPhaseSupported, harnessStepKind } from './harness/config.mjs';
+import { runHarnessTurn } from './harness/loop.mjs';
+import { buildWorkcard } from './harness/workcard.mjs';
 import {
   getPlan,
   recall,
@@ -216,8 +219,58 @@ export async function runTurn(db, {
     elapsed_ms: 0,
   };
 
+  const harnessConfig = getHarnessConfig();
   const observations = {};
-  let stepNo = 0;
+  const harnessEligible =
+    harnessPhaseSupported(phase) &&
+    !activeQuestion &&
+    !['quiz', 'interview', 'review'].includes(sessionMode);
+  let harnessComposed = null;
+
+  if (harnessEligible && harnessConfig.mode !== 'off') {
+    const stepKind = harnessStepKind(phase, routed, userText);
+    if (harnessConfig.mode === 'dry_run') {
+      const workcard = buildWorkcard({
+        unit,
+        phase,
+        routed,
+        userText,
+        stepKind,
+        config: harnessConfig,
+      });
+      addEvent(db, { turnId, type: 'workcard', payload: workcard });
+      trace.events.push({ type: 'workcard', step_kind: stepKind, tools: workcard.allowed_tools });
+    } else if (harnessConfig.mode === 'on') {
+      try {
+        harnessComposed = await runHarnessTurn({
+          db,
+          turnId,
+          unit,
+          conversation,
+          ctx,
+          userText,
+          phase,
+          routed,
+          sessionMode,
+          embeddingProvider,
+          retrievalConfig,
+          reranker,
+          trace,
+          config: harnessConfig,
+        });
+        observations.retrieval = harnessComposed.retrieval;
+        observations.coverage = harnessComposed.retrieval?.coverage ?? 'zero';
+        observations.materials = harnessComposed.materials ?? [];
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        addEvent(db, { turnId, type: 'harness_fallback', payload: { message } });
+        trace.events.push({ type: 'harness_fallback', message });
+        harnessComposed = null;
+      }
+    }
+  }
+
+  let stepNo = harnessComposed?.harness?.tool_calls ?? 0;
 
   async function callTool(name, args, fn, options = {}) {
     stepNo += 1;
@@ -259,6 +312,7 @@ export async function runTurn(db, {
     }
   }
 
+  if (!harnessComposed) {
   if (phase === 'plan') {
     observations.plan = await callTool('get_plan', { range: 'today' }, () => getPlan({ db, range: 'today' }));
     if (observations.plan) observations.plan = { items: observations.plan };
@@ -468,27 +522,33 @@ export async function runTurn(db, {
     observations.coverage = retrieval?.coverage ?? 'zero';
     observations.materials = retrieval && retrieval.coverage !== 'zero' ? (retrieval.hits ?? []) : [];
   }
+  }
 
-  const composeArgs = {
-    phase,
-    mode: sessionMode,
-    userText,
-    observations,
-    activeQuestion: observations.activeQuestion ?? null,
-    memory: { ...ctx.memory, recall: observations.memory ?? null },
-    plan: ctx.plan,
-    history: ctx.recentTurns,
-    citations: [],
-  };
-  const composed = onDelta
-    ? await composeAnswerStream(composeArgs, onDelta)
-    : await composeAnswer(composeArgs);
-  if (observations.retrieval?.warnings?.length) {
+  let composed;
+  if (harnessComposed) {
+    composed = harnessComposed;
+  } else {
+    const composeArgs = {
+      phase,
+      mode: sessionMode,
+      userText,
+      observations,
+      activeQuestion: observations.activeQuestion ?? null,
+      memory: { ...ctx.memory, recall: observations.memory ?? null },
+      plan: ctx.plan,
+      history: ctx.recentTurns,
+      citations: [],
+    };
+    composed = onDelta
+      ? await composeAnswerStream(composeArgs, onDelta)
+      : await composeAnswer(composeArgs);
+  }
+  if (!harnessComposed && observations.retrieval?.warnings?.length) {
     composed.warnings = [
       ...new Set([...(composed.warnings ?? []), ...observations.retrieval.warnings]),
     ];
   }
-  if (observations.retrieval && ['explain', 'chat'].includes(phase)) {
+  if (!harnessComposed && observations.retrieval && ['explain', 'chat'].includes(phase)) {
     const coverage = observations.retrieval.coverage;
     if (coverage === 'zero') {
       composed.answer = '这份资料里没讲这个点，我也不想编。要不要换一个材料或节点，或者让我用通用知识做个简短回答？';
@@ -539,7 +599,10 @@ export async function runTurn(db, {
   let questionType = null;
   let questionSource = null;
 
-  if (observations.quizError) {
+  if (harnessComposed) {
+    const kind = harnessComposed.harness?.step_kind;
+    agentAction = kind === 'check' ? 'check' : kind === 'chat' ? 'chat' : 'teach';
+  } else if (observations.quizError) {
     agentAction = 'error';
   } else if (observations.quizAttempt) {
     agentBand = observations.quizAttempt.band;
@@ -616,6 +679,7 @@ export async function runTurn(db, {
     },
     active_question: observations.activeQuestion ?? null,
     pending_plan_change: pendingPlanChange,
+    harness: harnessComposed?.harness ?? null,
     retrieval: observations.retrieval
       ? {
           coverage: observations.retrieval.coverage,

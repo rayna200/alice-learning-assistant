@@ -45,6 +45,7 @@ import {
   searchKnowledge,
 } from './kb/retrieval.mjs';
 import { runTurn } from './agent.mjs';
+import { getHarnessConfig } from './harness/config.mjs';
 
 const PORT = Number(process.env.AGENT_PORT ?? 8787);
 const HOST = '127.0.0.1';
@@ -52,6 +53,7 @@ const ARTIFACT_DIR = resolve('data/artifacts');
 await mkdir(ARTIFACT_DIR, { recursive: true });
 
 const db = openDb();
+const harnessConfig = getHarnessConfig(process.env);
 const embeddingConfig = loadEmbeddingConfig(process.env);
 const retrievalConfig = getRetrievalConfig(process.env);
 const rerankConfig = getRerankConfig(process.env);
@@ -87,6 +89,15 @@ app.get('/api/health', async () => {
     calibrated: Boolean(calibration),
     thresholds,
     rerank,
+    harness: {
+      mode: harnessConfig.mode,
+      model: harnessConfig.model,
+      max_tool_calls: harnessConfig.maxToolCalls,
+      max_model_rounds: harnessConfig.maxModelRounds,
+      search_timeout_ms: harnessConfig.searchTimeoutMs,
+      read_timeout_ms: harnessConfig.readTimeoutMs,
+      turn_deadline_ms: harnessConfig.turnDeadlineMs,
+    },
     retrieval: {
       embedding_version: activeEmbedding?.version ?? null,
       calibrated: Boolean(calibration),

@@ -1,0 +1,328 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createConversation,
+  createTurn,
+  createUnit,
+  getUnitContext,
+  openDb,
+} from '../db.mjs';
+import { createUploadedMaterial } from '../kb/store.mjs';
+import { processNextIngestRun } from '../kb/ingest.mjs';
+import { createFakeEmbeddingProvider } from '../kb/embed.mjs';
+import { readSection } from '../kb/retrieval.mjs';
+import { getHarnessConfig } from './config.mjs';
+import { runHarnessTurn } from './loop.mjs';
+import { toolCallKey, validateToolCall } from './tools.mjs';
+
+const MATERIAL_MD = `# RAG 与知识库
+
+RAG 先从材料里检索相关片段，再把片段放进上下文，让模型基于片段回答，并给出引用。
+
+## 2.1 检索
+
+检索质量取决于 chunk 切分和 embedding。chunk 太大，噪声多；chunk 太小，上下文不完整。
+`;
+
+async function createHarnessFixture() {
+  const db = openDb(':memory:');
+  const dir = await mkdtemp(join(tmpdir(), 'harness-loop-'));
+  const buffer = Buffer.from(MATERIAL_MD);
+  const hash = createHash('sha256').update(buffer).digest('hex');
+  const storedPath = join(dir, `${hash}.md`);
+  await writeFile(storedPath, buffer);
+  createUploadedMaterial(db, {
+    id: 'mat_harness',
+    title: 'RAG 与知识库',
+    filename: 'rag.md',
+    format: 'md',
+    sizeBytes: buffer.length,
+    textChars: MATERIAL_MD.length,
+    contentHash: hash,
+    storedPath,
+  });
+  const provider = createFakeEmbeddingProvider({ dim: 1024 });
+  const ingest = await processNextIngestRun(db, provider);
+  assert.equal(ingest.ok, true);
+
+  const conversationId = createConversation(db, { title: 'harness' });
+  const unitId = createUnit(db, { conversationId, nodeId: 'context-and-rag' });
+  const ctx = getUnitContext(db, unitId);
+  const turnId = createTurn(db, { unitId, mode: 'text' });
+  return { db, provider, unitId, turnId, ctx };
+}
+
+function finalFromToolMessages(messages) {
+  const toolMessage = [...messages].reverse().find((message) => message.role === 'tool');
+  if (!toolMessage) {
+    return {
+      role: 'assistant',
+      content: JSON.stringify({
+        answer: '材料里没讲。',
+        used_chunk_ids: [],
+        coverage_ack: 'zero',
+        refused: false,
+      }),
+    };
+  }
+  const toolResult = JSON.parse(toolMessage.content);
+  const hit = toolResult.hits?.[0];
+  return {
+    role: 'assistant',
+    content: JSON.stringify({
+      answer: hit ? 'RAG 先检索片段，再基于片段回答。' : '材料里没讲。',
+      used_chunk_ids: hit ? [hit.chunk_id] : [],
+      coverage_ack: toolResult.coverage ?? 'zero',
+      refused: false,
+    }),
+  };
+}
+
+test('read_section returns current section text and chunks', async () => {
+  const { db } = await createHarnessFixture();
+  const section = db
+    .prepare(
+      `SELECT s.id FROM sections s
+       JOIN chapters ch ON ch.id = s.chapter_id
+       WHERE ch.material_id = 'mat_harness' ORDER BY s.ordinal ASC LIMIT 1`,
+    )
+    .get();
+  const result = readSection(db, section.id);
+  assert.ok(result);
+  assert.equal(result.material_id, 'mat_harness');
+  assert.match(result.text, /RAG/);
+  assert.ok(result.chunks.length > 0);
+  assert.equal(readSection(db, 'sec_missing'), null);
+  db.close();
+});
+
+test('tool validation rejects bad args and sections outside search context', () => {
+  const context = {
+    allowedTools: ['search_materials', 'read_section'],
+    seenSectionIds: new Set(['sec_ok']),
+    allowedChunks: new Map(),
+  };
+  assert.equal(
+    validateToolCall({ name: 'search_materials', args: { query: '  ' }, context }).code,
+    'INVALID_ARGS',
+  );
+  assert.equal(
+    validateToolCall({ name: 'search_materials', args: { query: 'RAG', top_k: 99 }, context }).code,
+    'INVALID_ARGS',
+  );
+  assert.equal(
+    validateToolCall({ name: 'read_section', args: { section_id: 'sec_other' }, context }).code,
+    'READ_SECTION_NOT_IN_CONTEXT',
+  );
+  const read = validateToolCall({ name: 'read_section', args: { section_id: 'sec_ok' }, context });
+  assert.equal(read.ok, true);
+  assert.equal(
+    toolCallKey('search_materials', { query: ' RAG  检索 ', top_k: 6 }),
+    toolCallKey('search_materials', { query: 'rag 检索', top_k: 8 }),
+  );
+});
+
+test('harness loop calls search once, returns final JSON and builds citations', async () => {
+  const { db, provider, unitId, turnId, ctx } = await createHarnessFixture();
+  const config = {
+    ...getHarnessConfig({ MIMO_API_KEY: 'test', HARNESS_MODE: 'on' }),
+    maxToolCalls: 3,
+    maxModelRounds: 3,
+    turnDeadlineMs: 10000,
+    searchTimeoutMs: 5000,
+    readTimeoutMs: 2000,
+  };
+  let calls = 0;
+  const chatFn = async ({ messages, forceFinal }) => {
+    calls += 1;
+    if (forceFinal || calls > 1) {
+      return { message: finalFromToolMessages(messages), usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }, model: 'fake', latency_ms: 1 };
+    }
+    return {
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: {
+              name: 'search_materials',
+              arguments: JSON.stringify({ query: 'RAG 检索片段' }),
+            },
+          },
+        ],
+      },
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      model: 'fake',
+      latency_ms: 1,
+    };
+  };
+  const trace = { phase: 'explain', preface: '', steps: [], events: [], elapsed_ms: 0 };
+  const result = await runHarnessTurn({
+    db,
+    turnId,
+    unit: ctx.unit,
+    conversation: ctx.conversation,
+    ctx,
+    userText: 'RAG 怎么检索？',
+    phase: 'explain',
+    routed: { phase: 'explain', needsKnowledge: true, reason: 'test' },
+    sessionMode: 'explain',
+    embeddingProvider: provider,
+    retrievalConfig: {
+      tFull: 0,
+      tPartial: 0,
+      minTermCoverage: 0,
+      minZeroTermCoverage: 0,
+    },
+    reranker: null,
+    trace,
+    config,
+    chatFn,
+  });
+
+  assert.equal(result.harness.tool_calls, 1);
+  assert.equal(result.harness.rounds, 2);
+  assert.ok(result.citations.length > 0);
+  assert.match(result.answer, /RAG/);
+  assert.equal(trace.steps[0].tool, 'search_materials');
+  assert.equal(trace.steps[0].status, 'ok');
+  db.close();
+});
+
+test('harness stops at tool budget and finalizes from existing results', async () => {
+  const { db, provider, turnId, ctx } = await createHarnessFixture();
+  const config = {
+    ...getHarnessConfig({ MIMO_API_KEY: 'test', HARNESS_MODE: 'on' }),
+    maxToolCalls: 2,
+    maxModelRounds: 2,
+    turnDeadlineMs: 10000,
+    searchTimeoutMs: 5000,
+    readTimeoutMs: 2000,
+  };
+  let calls = 0;
+  const chatFn = async ({ messages, forceFinal }) => {
+    calls += 1;
+    if (forceFinal) {
+      return { message: finalFromToolMessages(messages), usage: null, model: 'fake', latency_ms: 1 };
+    }
+    return {
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: `call_${calls}`,
+            type: 'function',
+            function: {
+              name: 'search_materials',
+              arguments: JSON.stringify({ query: 'RAG 检索片段' }),
+            },
+          },
+        ],
+      },
+      usage: null,
+      model: 'fake',
+      latency_ms: 1,
+    };
+  };
+  const trace = { phase: 'explain', preface: '', steps: [], events: [], elapsed_ms: 0 };
+  const result = await runHarnessTurn({
+    db,
+    turnId,
+    unit: ctx.unit,
+    conversation: ctx.conversation,
+    ctx,
+    userText: 'RAG 怎么检索？',
+    phase: 'explain',
+    routed: { phase: 'explain', needsKnowledge: true, reason: 'test' },
+    sessionMode: 'explain',
+    embeddingProvider: provider,
+    retrievalConfig: {
+      tFull: 0,
+      tPartial: 0,
+      minTermCoverage: 0,
+      minZeroTermCoverage: 0,
+    },
+    reranker: null,
+    trace,
+    config,
+    chatFn,
+  });
+
+  assert.equal(result.harness.tool_calls, 2);
+  assert.equal(result.harness.stop_reason, 'budget_exhausted');
+  assert.ok(result.harness.finalization_calls >= 1);
+  assert.ok(trace.steps.some((step) => step.status === 'duplicate'));
+  db.close();
+});
+
+test('harness turns tool timeout into a model-visible error and fails closed', async () => {
+  const { db, provider, turnId, ctx } = await createHarnessFixture();
+  const hangingProvider = {
+    ...provider,
+    async embedOne() {
+      return new Promise(() => {});
+    },
+  };
+  const config = {
+    ...getHarnessConfig({ MIMO_API_KEY: 'test', HARNESS_MODE: 'on' }),
+    maxToolCalls: 2,
+    maxModelRounds: 2,
+    turnDeadlineMs: 5000,
+    searchTimeoutMs: 5,
+    readTimeoutMs: 5,
+  };
+  let calls = 0;
+  const chatFn = async ({ messages, forceFinal }) => {
+    calls += 1;
+    if (forceFinal || calls > 1) {
+      return { message: finalFromToolMessages(messages), usage: null, model: 'fake', latency_ms: 1 };
+    }
+    return {
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_timeout',
+            type: 'function',
+            function: { name: 'search_materials', arguments: JSON.stringify({ query: 'RAG 检索' }) },
+          },
+        ],
+      },
+      usage: null,
+      model: 'fake',
+      latency_ms: 1,
+    };
+  };
+  const trace = { phase: 'explain', preface: '', steps: [], events: [], elapsed_ms: 0 };
+  const result = await runHarnessTurn({
+    db,
+    turnId,
+    unit: ctx.unit,
+    conversation: ctx.conversation,
+    ctx,
+    userText: 'RAG 怎么检索？',
+    phase: 'explain',
+    routed: { phase: 'explain', needsKnowledge: true, reason: 'test' },
+    sessionMode: 'explain',
+    embeddingProvider: hangingProvider,
+    retrievalConfig: { tFull: 0, tPartial: 0, minTermCoverage: 0, minZeroTermCoverage: 0 },
+    reranker: null,
+    trace,
+    config,
+    chatFn,
+  });
+
+  assert.equal(trace.steps[0].tool, 'search_materials');
+  assert.equal(trace.steps[0].status, 'timeout');
+  assert.ok(result.warnings.includes('NO_RETRIEVAL'));
+  assert.match(result.answer, /没讲/);
+  db.close();
+});
