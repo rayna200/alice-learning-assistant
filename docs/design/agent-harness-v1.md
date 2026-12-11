@@ -1,10 +1,11 @@
 # Agent Harness v1 — 有界工具循环运行时
 
 Date: 2026-12-11  
-Status: **DRAFT — 待评审。批准前不改变现有实现依据。**  
+Status: **DRAFT — A 工具清单已确认；B 运行时设计待评审。批准前不改变现有实现依据。**  
 Scope: 文本回合的 Agent harness：程序化学习流程、逐回合工单、检索工具选择、有界循环、预算/超时/失败、断点恢复、黑盒验收。
 
 Related:
+- `docs/design/agent-harness-v1-tool-inventory.md` — A 前置：动作→工具清单（2026-12-11 已确认）
 - `docs/design/current-v3.md` — 冻结的语音/学习 UI 合同（本文不改它）
 - `docs/design/agent-runtime-spec-v1.md` — 当前已实现的简化 runtime
 - `docs/design/agent-infrastructure-v1.md` — 目标架构 DRAFT
@@ -18,7 +19,7 @@ Related:
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | v0.1 | 2026-12-11 | 初稿。提出程序拥有单元流程、模型只做当前步骤的检索决策；检索工具模型可选、测验/评分/进度程序绑定；有界循环、超时/失败/预算；非流式第一版；三步落地；黑盒验收。 |
-| v0.2 | 待定 | 评审后确认开放问题，转为 APPROVED。 |
+| v0.2 | 2026-12-11 | 按 A 确认结果回填：10 个工具（2 可见 + 8 程序绑定）；评分/记录拆开；跳过=记录+推进；完成并入 `advance_question`；记忆/计划程序绑定；面试/联网延期；B 剩余问题见 §12.2。 |
 
 ### 0.1 本文取代的旧决策（批准后生效）
 
@@ -166,11 +167,11 @@ unit_created
 | `unit_created` | 建 unit、node、target_minutes、teaching_mode | — |
 | `topic_confirmed` | 确认材料范围/节点；写 checkpoint | — |
 | `teaching_step` | 生成 Workcard；运行 harness；校验回答/引用；落 message/trace | 决定检索与最终回答 |
-| `quiz_ready` | 调 `generate_quiz`（MiMo）→ validator → 持久化 5 题 | 只生成题面/答案键（由程序调用） |
+| `quiz_ready` | 调 `generate_quiz`（MiMo）→ 校验/修复/建会话，持久化 5 题 | 只生成题面/答案键（由程序调用） |
 | `question_active` | 写 `active_question_json`；只下发 public question | — |
-| `scoring` | 调 `score_answer`（DeepSeek）→ attempt；事务内推进 | — |
+| `scoring` | 调 `score_quiz_answer`（DeepSeek）→ `record_quiz_attempt`；同一事务推进 `advance_question` | — |
 | `feedback` | 组装反馈、来源引文；低分时程序发起补讲检索、计划提议、记忆 | — |
-| `unit_completed` | 汇总 5 题分数/薄弱点；写 unit 完成状态 | — |
+| `unit_completed` | 最后一题 `advance_question` 返回 completed；写 unit 小结/薄弱点 | — |
 
 ### 3.3 断点恢复
 
@@ -306,27 +307,33 @@ Workcard 是程序生成的、只描述**当前步骤**的 JSON。模型不看�
 
 ### 5.2 工具表
 
+> 以 `agent-harness-v1-tool-inventory.md`（A，2026-12-11 确认）为唯一工具清单。  
+> 模型可见 2 个；程序绑定 8 个；跳过题=记录 skipped + 推进；完成单元合并进 `advance_question`。
+
 | 工具 | 归属 | 模型可见 | 输入 | 输出 | 超时 | 副作用 |
 |---|---|---|---|---|---|---|
 | `search_materials` | 检索 | ✅ | `query`, `node_id?`, `top_k?` | RAG `{coverage,hits,sections,citations,warnings,meta}` | 8s | 无 |
 | `read_section` | 检索 | ✅ | `section_id`, `max_chars?` | section 全文 + heading + page | 3s | 无 |
-| `search_web` | 检索 | ❌ | — | — | — | v1 禁用（ADR-0001） |
-| `generate_quiz` | 测验 | ❌ | `unit_id`, `node_id`, `material_id?` | 5 题 session | 60s | 写 quiz_sessions/questions |
-| `score_answer` | 测验 | ❌ | `question_id`, `answer` | score/band/missing/feedback | 8s | 写 quiz_attempts |
-| `record_progress` | 进度 | ❌ | unit/session/step | checkpoint | 100ms | 写 DB |
-| `advance_question` | 进度 | ❌ | session_id | next/complete | 100ms | 写 DB |
+| `generate_quiz` | 考评 | ❌ | `unit_id`, `node_id`, `material_id?` | 5 题 session（已校验） | 60s | 写 quiz_sessions/questions |
+| `score_quiz_answer` | 考评 | ❌ | `question_id`, `answer` | score/band/missing/feedback | 8s | 无（不写 attempt） |
+| `record_quiz_attempt` | 进度 | ❌ | `question_id`, `answer`, `score`, `band`, ... | 不可变 attempt | 100ms | 写 quiz_attempts |
+| `advance_question` | 进度 | ❌ | `session_id` | next / completed + summary | 100ms | 写 current_index/status/summary |
 | `recall_memory` | 记忆 | ❌ | scope/id | summary | 100ms | 读 DB |
 | `remember` | 记忆 | ❌ | note/weak_points | memory id | 100ms | 写 DB |
-| `get_plan` / `update_plan` | 计划 | ❌ | range/change | plan/pending | 100ms | 读/写 pending |
-| `legacy_fixtures` | — | ❌ | — | — | — | 不再对 harness 暴露 |
+| `get_plan` | 计划 | ❌ | range | plan items | 100ms | 读 DB |
+| `propose_plan_change` | 计划 | ❌ | change | pending request | 100ms | 写 plan_change_requests |
+
+**不进 harness 的工具**：`search_web`（ADR-0001 延期）、fixture `start_quiz` / `start_interview`、关键词 `score_answer`、管理面 upload/reingest/delete/restore/setRole、retrieval preview、TTS、judge。
 
 ### 5.3 明确边界（不和稀泥）
 
-- 模型**不能**调用 `generate_quiz`、`score_answer`、`record_progress`、`advance_question`、`remember`、`update_plan`。
+- 模型**不能**调用 `generate_quiz`、`score_quiz_answer`、`record_quiz_attempt`、`advance_question`、`remember`、`propose_plan_change`、`get_plan`、`recall_memory`。
 - 模型**不能**决定“出几题、这题几分、是否下一题、是否完成单元”。
 - 程序**不**在教学步骤替模型选检索 query；它只提供 scope/policy/budget。
 - 程序可以在测验反馈/补讲步骤调用同一个检索服务，但那是**程序发起**的确定性补讲，不暴露成模型工具，也不改变“模型只选检索工具”的边界。
 - `read_section` 只允许读本次检索 hit 指向的 section；不允许任意 `material_id` 扫库。
+- **跳过题不是工具**：程序调用 `record_quiz_attempt`（band=skipped）+ `advance_question`。
+- **完成单元不是独立工具**：最后一题 `advance_question` 返回 `completed` 并写本组小结。
 - 所有工具参数由程序校验；模型生成的参数不合法 → `INVALID_ARGS`，不执行。
 
 ### 5.4 工具注册表
@@ -485,12 +492,13 @@ program.buildWorkcard()
 | 阶段 | 谁做 | 关键点 |
 |---|---|---|
 | 确认学什么 | 程序 | node、材料范围、target 20 分钟 |
-| 5 题生成 | 程序调 MiMo | 5 类型、validator、source_chunk_ids、answer_key/rubric |
+| 5 题生成 | 程序调 `generate_quiz`（MiMo） | 5 类型、校验/修复、source_chunk_ids、answer_key/rubric |
 | 题目下发 | 程序 | 只发 public；source_label 可见，quote 不可见 |
-| 作答 | 程序 | active_question；重复提交幂等 |
-| 评分 | 程序调 DeepSeek | 独立评分；8s；不回退 MiMo |
-| 反馈/下一题 | 程序 | 分数、missing、来源引文；低分补讲 + 计划提议 + 记忆 |
-| 完成 | 程序 | 5 题后 summary；checkpoint |
+| 作答 | 程序 | active_question；重复提交幂等；跳过=记录 skipped + 推进 |
+| 评分 | 程序调 `score_quiz_answer`（DeepSeek） | 独立评分；8s；不回退 MiMo |
+| 记录 | 程序调 `record_quiz_attempt` | 不可变 attempt；与评分分开 |
+| 反馈/下一题 | 程序 | 分数、missing、来源引文；`advance_question` 推下一题；低分补讲 + 计划提议 + 记忆 |
+| 完成 | 程序 | 最后一题 `advance_question` 返回 completed；写 summary/checkpoint |
 | 恢复 | 程序 | `reconcile_checkpoint()`；stale 检测 |
 
 **模型在这些步骤里不选工具、不决定题数/分数/进度。**  
@@ -632,28 +640,38 @@ program.buildWorkcard()
 
 ---
 
-## 12. 开放问题（评审时请拍板）
+## 12. 评审状态
 
-1. **v1 工具集**：只暴露 `search_materials`，还是加 `read_section`？  
-   推荐：两个都上。search 解决“换说法”，read_section 解决“片段不够”；后者只允许本次 hit 的 section。
-2. **上限数值**：3 次工具 / 3 轮模型 / 8s search / 3s read / 25s 总时限，是否接受？  
+### 12.1 A 已确认（2026-12-11）
+
+- 10 个工具：2 个模型可见检索 + 8 个程序绑定。
+- `read_section` 进 v1。
+- 评分与记录拆开。
+- 跳过题=记录 skipped + 推进，不单独成工具。
+- 完成单元合并进 `advance_question`。
+- 记忆/计划程序绑定，模型只看 Workcard 摘要。
+- `list_materials` / 材料树这次不做。
+- 真实面试出题/评分这次不做（下一版独立考评合同）。
+- 联网/抓网页继续不做（ADR-0001 延期）。
+
+### 12.2 B 仍需评审确认
+
+1. **上限数值**：3 次工具 / 3 轮模型 / 8s search / 3s read / 25s 总时限，是否接受？  
    推荐先按这个跑，后续用 trace 调。
-3. **重复提交语义**：同答案返回 `200 already_scored`，不同答案 `409`，是否接受？  
+2. **重复提交语义**：同答案返回 `200 already_scored`，不同答案 `409`，是否接受？  
    推荐是；页面按 idempotent 处理。
-4. **非流式范围**：只让 harness 的 teach/check/chat 非流式，legacy SSE 保留，是否接受？  
+3. **非流式范围**：只让 harness 的 teach/check/chat 非流式，legacy SSE 保留，是否接受？  
    推荐是；语音链路不动。
-5. **Provider 要求**：harness v1 只对原生 OpenAI tool calling 的 provider 开启（MiMo 优先），不支持的原路径继续 legacy，是否接受？  
+4. **Provider 要求**：harness v1 只对原生 OpenAI tool calling 的 provider 开启（MiMo 优先），不支持的原路径继续 legacy，是否接受？  
    推荐是；不做 JSON-mode 假工具调用。
-6. **`check` 步骤**：纳入 v1 harness（用材料对照用户复述），还是先保留提示式 check？  
+5. **`check` 步骤**：纳入 v1 harness（用材料对照用户复述），还是先保留提示式 check？  
    推荐纳入；否则“check 检索但不用”的问题仍在。
-7. **Workcard 可见性**：只在 `turn_events`/开发接口记录，还是 `TurnResult` 返回摘要？  
+6. **Workcard 可见性**：只在 `turn_events`/开发接口记录，还是 `TurnResult` 返回摘要？  
    推荐 `turn_events` 全文 + `TurnResult.harness` 摘要；不把全文给用户。
-8. **checkpoint 存储**：复用现有 `active_question_json + quiz_sessions + quiz_attempts`，不加新表；是否接受？  
+7. **checkpoint 存储**：复用现有 `active_question_json + quiz_sessions + quiz_attempts`，不加新表；是否接受？  
    推荐是；用事务保证评分+推进原子性。
-9. **引用修复**：模型 `used_chunk_ids` 非法时，修复一次；仍非法则由程序挂最近 retrieval citations + warning；是否接受？  
+8. **引用修复**：模型 `used_chunk_ids` 非法时，修复一次；仍非法则由程序挂最近 retrieval citations + warning；是否接受？  
    推荐是；不允许模型自带 quote。
-10. **`search_web`**：继续禁用，是否确认？  
-    推荐是（ADR-0001）。
 
 ---
 
