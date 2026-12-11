@@ -1,7 +1,7 @@
 # Agent Harness v1 — 有界工具循环运行时
 
 Date: 2026-12-11  
-Status: **DRAFT — A 工具清单已确认；B 运行时设计待评审。批准前不改变现有实现依据。**  
+Status: **APPROVED — A 工具清单 + B 运行时设计（2026-12-11 确认）**  
 Scope: 文本回合的 Agent harness：程序化学习流程、逐回合工单、检索工具选择、有界循环、预算/超时/失败、断点恢复、黑盒验收。
 
 Related:
@@ -19,7 +19,8 @@ Related:
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | v0.1 | 2026-12-11 | 初稿。提出程序拥有单元流程、模型只做当前步骤的检索决策；检索工具模型可选、测验/评分/进度程序绑定；有界循环、超时/失败/预算；非流式第一版；三步落地；黑盒验收。 |
-| v0.2 | 2026-12-11 | 按 A 确认结果回填：10 个工具（2 可见 + 8 程序绑定）；评分/记录拆开；跳过=记录+推进；完成并入 `advance_question`；记忆/计划程序绑定；面试/联网延期；B 剩余问题见 §12.2。 |
+| v0.2 | 2026-12-11 | 按 A 确认结果回填：10 个工具（2 可见 + 8 程序绑定）；评分/记录拆开；跳过=记录+推进；完成并入 `advance_question`；记忆/计划程序绑定；面试/联网延期。 |
+| v0.3 | 2026-12-11 | B 默认值全收；provider 方案 A（MiMo harness / DeepSeek 评分 / Qwen 离线裁判）；补充 OpenAI-compatible tool calling 澄清与 MiMo ASR env；B 转为 APPROVED。 |
 
 ### 0.1 本文取代的旧决策（批准后生效）
 
@@ -428,8 +429,26 @@ program.buildWorkcard()
 - 循环、预算、去重、校验、持久化、停止条件全部在 `server/harness/*` 自己写。
 - 不引入 LangChain / LlamaIndex / AutoGen / CrewAI 等编排框架。
 - 工具参数 schema 用 JSON Schema + 手写校验（或轻量 validator），不把框架的 agent 抽象带进来。
-- MiMo 支持 OpenAI `tools`（官方文档：https://mimo.mi.com/docs/en-US/api/chat/openai-api ）；注意 thinking 模式会返回 `reasoning_content`，多轮 tool call 必须原样保留，否则可能 400。v1 建议 `thinking: disabled`，或显式保存并回传 `reasoning_content`。
-- 第一版只对**支持原生 OpenAI tool calling 的 provider**启用 harness；不支持的原路径继续 legacy，不做 JSON-mode 假工具调用。
+- **“OpenAI tool calling”是协议，不是 OpenAI 模型**：请求用 `tools: [{type:'function', function:{name, description, parameters}}]`，响应读 `message.tool_calls[]`；`openai` npm 包只是说这个协议的客户端，`baseURL` 指向 MiMo / DeepSeek / 其他兼容厂商。
+- MiMo 支持 OpenAI-compatible `tools`（官方文档：https://mimo.mi.com/docs/en-US/api/chat/openai-api ）；注意 thinking 模式会返回 `reasoning_content`，多轮 tool call 必须原样保留，否则可能 400。v1 建议 `thinking: disabled`，或显式保存并回传 `reasoning_content`。
+- 第一版只对**支持 OpenAI-compatible function calling 的 provider**启用 harness；不支持的原路径继续 legacy，不做 JSON-mode 假工具调用。
+
+### 6.6 Provider 分工（方案 A，2026-12-11 确认）
+
+| 角色 | Provider / 模型 | 用途 | 备注 |
+|---|---|---|---|
+| Harness / 教学 | MiMo `mimo-v2.6-flash` | tool loop、explain/chat | OpenAI-compatible tools；thinking 关闭；`openai` SDK baseURL 指向 `MIMO_BASE_URL` |
+| 出题 | MiMo `mimo-v2.6-pro` | `generate_quiz` | 程序绑定，不在 harness tool list |
+| 测验评分 | DeepSeek `deepseek-flash` | `score_quiz_answer` | **独立评分**；不做 harness |
+| 离线裁判 | Qwen `qwen3.8-max`（`JUDGE_*`） | quiz 质量 / 评分一致性验收脚本 | **不在 runtime**；不是 live scorer；本地 fallback `qwen2.5:3b` |
+| ASR（后续） | MiMo `mimo-v2.5-asr` | 语音输入转文本 | env 已准备；**尚未接入代码**；不属于 harness v1 |
+| Embedding | Ollama `bge-m3` | RAG dense | 现有 |
+| Rerank | ONNX BGE reranker | RAG 重排 | 现有 |
+| TTS | Breezeblue | 语音输出 | 现有 |
+
+**为什么评分不能用 DeepSeek 同时做 harness**：DeepSeek 是当前 live scorer；如果它也做教学/工具循环，评分就不独立（INV-4）。方案 A 保持 MiMo 教学 + DeepSeek 评分 + Qwen 离线裁判。
+
+**ASR 说明**：`MIMO_ASR_ENDPOINT=https://api.xiaomimimo.com/v1/chat/completions`、`MIMO_ASR_MODEL=mimo-v2.5-asr`、`MIMO_ASR_LANGUAGE=auto|zh|en`；支持 wav/mp3，base64 ≤10MB。当前只写 env，不写 ASR 代码；语音层接入时再实现。
 
 ---
 
@@ -654,24 +673,20 @@ program.buildWorkcard()
 - 真实面试出题/评分这次不做（下一版独立考评合同）。
 - 联网/抓网页继续不做（ADR-0001 延期）。
 
-### 12.2 B 仍需评审确认
+### 12.2 B 默认值（2026-12-11 已确认）
 
-1. **上限数值**：3 次工具 / 3 轮模型 / 8s search / 3s read / 25s 总时限，是否接受？  
-   推荐先按这个跑，后续用 trace 调。
-2. **重复提交语义**：同答案返回 `200 already_scored`，不同答案 `409`，是否接受？  
-   推荐是；页面按 idempotent 处理。
-3. **非流式范围**：只让 harness 的 teach/check/chat 非流式，legacy SSE 保留，是否接受？  
-   推荐是；语音链路不动。
-4. **Provider 要求**：harness v1 只对原生 OpenAI tool calling 的 provider 开启（MiMo 优先），不支持的原路径继续 legacy，是否接受？  
-   推荐是；不做 JSON-mode 假工具调用。
-5. **`check` 步骤**：纳入 v1 harness（用材料对照用户复述），还是先保留提示式 check？  
-   推荐纳入；否则“check 检索但不用”的问题仍在。
-6. **Workcard 可见性**：只在 `turn_events`/开发接口记录，还是 `TurnResult` 返回摘要？  
-   推荐 `turn_events` 全文 + `TurnResult.harness` 摘要；不把全文给用户。
-7. **checkpoint 存储**：复用现有 `active_question_json + quiz_sessions + quiz_attempts`，不加新表；是否接受？  
-   推荐是；用事务保证评分+推进原子性。
-8. **引用修复**：模型 `used_chunk_ids` 非法时，修复一次；仍非法则由程序挂最近 retrieval citations + warning；是否接受？  
-   推荐是；不允许模型自带 quote。
+| 决策 | 结果 |
+|---|---|
+| 上限：3 次工具 / 3 轮模型 / search 8s / read 3s / 25s 总时限 | ✅ 全收 |
+| 重复提交：同答案 `200 already_scored`，不同答案 `409` | ✅ 全收 |
+| 非流式范围：teach/check/chat harness 非流式，legacy SSE 保留 | ✅ 全收 |
+| Provider：方案 A — MiMo harness / DeepSeek 评分 / Qwen 离线裁判 | ✅ 确认 |
+| `check` 步骤纳入 v1 harness | ✅ 全收 |
+| Workcard：`turn_events` 全文 + `TurnResult.harness` 摘要 | ✅ 全收 |
+| checkpoint：复用现有表，不加新表；评分+推进原子事务 | ✅ 全收 |
+| 引用修复：非法 `used_chunk_ids` 修复一次，仍非法由程序挂最近引用 + warning | ✅ 全收 |
+
+**OpenAI-compatible 说明**：这里的 “OpenAI tool calling” 指协议形状，不是 OpenAI 模型；`openai` SDK 只作为客户端，baseURL 指向 MiMo。DeepSeek 虽然也支持 tool calling，但按方案 A 保留为独立评分模型，不进入 harness。
 
 ---
 

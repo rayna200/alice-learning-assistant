@@ -14,7 +14,7 @@ docs/
 ├── design/
 │   ├── current-v3.md                 ← 当前设计（实现契约，v3）
 │   ├── agent-runtime-spec-v1.md      ← 当前 Agent runtime 实现规范
-│   ├── agent-harness-v1.md           ← 有界工具循环 harness DRAFT（待评审）
+│   ├── agent-harness-v1.md           ← 有界工具循环 harness（已确认）
 │   ├── agent-harness-v1-tool-inventory.md ← A 前置：动作→工具清单（已确认）
 │   ├── grounded-quiz-v1.md           ← 真实知识库 + 5 题出题/评分（已实现）
 │   ├── knowledge-base-v1.md          ← RAG v1 知识库设计（历史）
@@ -53,7 +53,7 @@ docs/
 |---|---|---|
 | `design/current-v3.md` | 当前设计文档，写代码前看这份 | **v3，LOCKED — IMPLEMENTATION CONTRACT** |
 | `design/agent-runtime-spec-v1.md` | 当前 Agent runtime 的真实实现：回合、模式、工具、存储、API、已知缺口 | **CURRENT — Implemented** |
-| `design/agent-harness-v1.md` | 有界工具循环运行时：程序流程、Workcard、工具分工、预算/失败、断点恢复、黑盒验收 | **DRAFT — 待评审；批准后部分取代 v3/runtime-spec-v1** |
+| `design/agent-harness-v1.md` | 有界工具循环运行时：程序流程、Workcard、工具分工、预算/失败、断点恢复、黑盒验收 | **APPROVED — 2026-12-11；实现前按三步落地** |
 | `design/agent-harness-v1-tool-inventory.md` | A 前置：从学习单元动作收敛出的 10 个工具清单、与现有工具比对、不做/选做 | **APPROVED — A 产出（2026-12-11）** |
 | `design/grounded-quiz-v1.md` | 真实知识库检索、5 题出题、DeepSeek 评分、验收规则 | **CURRENT — Implemented; PASSED** |
 | `design/knowledge-ingestion-v3.md` | RAG v3 入库：L0-L5、父子索引、artifacts、版本、软删除/重入库 | **CURRENT — Implemented** |
