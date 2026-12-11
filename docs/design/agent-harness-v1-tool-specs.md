@@ -1,9 +1,21 @@
 # Agent Harness v1 — 工具规格书（C）
 
 Date: 2026-12-11  
-Status: **DRAFT — 待 grill / 评审；不是实现代码。**  
+Status: **APPROVED — C 工具规格书（2026-12-11 grill 全按推荐确认）**  
 输入：`agent-harness-v1-tool-inventory.md`（A，已确认）+ `agent-harness-v1.md`（B，已确认）。  
 本文只写每个工具的 4 个问题与 3 条规矩；工具 schema、具体 API、超时实现在 B/后续实现中落地。
+
+## 0.0 Grill 确认记录（2026-12-11）
+
+| 问题 | 结论 |
+|---|---|
+| Q1 预算口径 | 3 次只算模型可见检索工具；程序绑定工具按流程事件计数，不占 agent 3 次 |
+| Q2 检索范围 | scope 由程序固定；agent 只改 query/top_k；read_section 只读本回合 search hit 的 section，≤2 次 |
+| Q3 测验可见性 | generate/score/record/advance 对 agent 完全不可见；程序组装用户内容 |
+| Q4 失败/重复 | 评分失败不自动重试、不写 attempt；同答案幂等、不同答案 409；跳过不评分 |
+| Q5 计划变更 | 只新增/修改未来项；不删除、不改已完成、不绕过确认；每 unit 最多 1 条 pending |
+| Q6 记忆/计划 | remember 只写 summary+weak_points；get_plan 只 today/week；都由程序注入 Workcard |
+| Q7 引用归属 | agent 只给 used_chunk_ids；quote/citation 由程序从 chunk 重建；禁止复述 chunk id/quote/JSON |
 
 ## 0. 读法
 
@@ -361,19 +373,17 @@ pending request id + change 描述（新增/修改未来计划项）；计划本
 
 ---
 
-## 11. 待 grill 的假设（初稿标记）
+## 11. 已确认的边界（2026-12-11）
 
-以下点会改变多个工具的边界，需在 grill 中确认：
-
-1. **总工具预算**：B 已定 3 次/回合；本稿沿用。是否要更宽松（4-5）？
-2. **read_section 范围**：只能读本次 search hit 指向的 section；是否允许同 unit scope 内任意 section？
-3. **search scope 控制权**：程序固定 node/collection/material scope；agent 只能改 query/top_k。是否允许 agent 指定 material_id？
-4. **program-bound 结果是否给 agent**：本稿给“无”或“摘要”；是否允许 agent 看到 score/next 摘要用于措辞？
-5. **score_quiz_answer 失败重试**：不自动重试；用户重答才重评。是否允许程序自动重试一次？
-6. **skip 的记录**：跳过=record(skipped)+advance；是否需要评分模型参与？本稿不参与。
-7. **propose_plan_change 范围**：只允许新增/修改未来项，不允许删除；是否允许删除？
-8. **remember 内容上限**：只允许 summary/weak_points，不允许原文/answer_key/PII；是否接受？
-9. **get_plan range**：v1 只 today/week；是否需要 all？
-10. **citation 复述**：agent 只给 used_chunk_ids，不提供 quote；UI 显示程序重建引用。是否接受？
-11. **operational result 的 agent 可见性**：generate/score/record/advance 对本稿完全不可见；是否接受“agent 不参与测验流程”？
-12. **单回合工具调用总数**：3 次是否包含 program-bound 工具？本稿“3 次”只指模型可见工具；程序绑定按流程事件计数。是否接受这个口径？
+1. 总预算：3 次模型可见工具/回合；程序绑定工具按流程事件计数，不占这 3 次。
+2. `read_section`：只读本回合 search hit 指向的 section；≤2 次。
+3. `search_materials` scope：程序固定；agent 只改 query/top_k。
+4. program-bound 结果：对 agent 不可见；agent 只在 recall/get_plan 时拿程序注入摘要。
+5. 评分失败：不自动重试、不写 attempt；用户重答才重评。
+6. 跳过：record(skipped) + advance；不调用评分模型。
+7. `propose_plan_change`：只新增/修改未来项；不删除、不改已完成；每 unit ≤1 pending。
+8. `remember`：只写 summary/weak_points；禁止原文/answer_key/PII。
+9. `get_plan`：v1 只 today/week。
+10. 引用：agent 只给 used_chunk_ids；quote/citation 由程序重建；禁止复述 chunk id/quote/JSON。
+11. 测验流程：agent 不参与 generate/score/record/advance。
+12. 工具次数口径：3 次只指模型可见检索工具；程序绑定不占 agent 预算。
