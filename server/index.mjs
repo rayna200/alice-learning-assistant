@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
+import fastifyStatic from '@fastify/static';
 import multipart from '@fastify/multipart';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -50,6 +51,8 @@ import { getHarnessConfig } from './harness/config.mjs';
 const PORT = Number(process.env.AGENT_PORT ?? 8787);
 const HOST = '127.0.0.1';
 const ARTIFACT_DIR = resolve('data/artifacts');
+const DIST_DIR = resolve('dist');
+const HAS_DIST = existsSync(join(DIST_DIR, 'index.html'));
 await mkdir(ARTIFACT_DIR, { recursive: true });
 
 const db = openDb();
@@ -63,11 +66,16 @@ const ingestWorker = startIngestWorker(db, { provider: embeddingProvider });
 const consoleHtml = readFileSync(new URL('./console.html', import.meta.url), 'utf8');
 const app = Fastify({ logger: false });
 await app.register(multipart, { limits: { fileSize: 100 * 1024 * 1024, files: 40 } });
+if (HAS_DIST) {
+  await app.register(fastifyStatic, { root: DIST_DIR, prefix: '/', wildcard: false });
+}
 app.addHook('onClose', async () => {
   ingestWorker.stop();
 });
 
-app.get('/', async (_req, reply) => reply.redirect('/agent'));
+if (!HAS_DIST) {
+  app.get('/', async (_req, reply) => reply.redirect('/agent'));
+}
 app.get('/agent', async (_req, reply) => reply.type('text/html; charset=utf-8').send(consoleHtml));
 app.get('/api/health', async () => {
   const activeEmbedding = getIndexState(db, 'active_embedding_version');
@@ -572,6 +580,14 @@ app.get('/api/conversations/:id/state', async (req, reply) => {
   const state = getState(db, req.params.id);
   if (!state) return reply.code(404).send({ code: 'CONVERSATION_NOT_FOUND', message: 'conversation not found' });
   return state;
+});
+
+app.setNotFoundHandler((req, reply) => {
+  if (req.url.startsWith('/api') || req.url === '/agent') {
+    return reply.code(404).send({ code: 'NOT_FOUND', message: 'not found' });
+  }
+  if (HAS_DIST) return reply.sendFile('index.html');
+  return reply.code(404).send({ code: 'NOT_FOUND', message: 'not found' });
 });
 
 app.setErrorHandler((error, _req, reply) => {

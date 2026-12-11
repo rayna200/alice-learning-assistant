@@ -58,7 +58,7 @@ Design: `docs/design/agent-harness-v1.md` + `agent-harness-v1-tool-specs.md`
   - quiz 模式：开始测验、评分、下一题正常，`harness:null`。
 - 页面：非流式 harness 回合完成后显示 Harness: v1 · stop_reason · rounds · tools；检索面板/引用正常。
 
-## 4. 环境
+## 4. 环境与入口
 
 ```env
 HARNESS_MODE=on
@@ -72,6 +72,12 @@ HARNESS_MODEL_TIMEOUT_MS=30000
 HARNESS_SEARCH_TOP_K=6
 HARNESS_READ_MAX_CHARS=4000
 ```
+
+入口：
+
+- `http://127.0.0.1:8787/`：Fastify 直接服务 `dist/` 的主站（有数字人）；需要先 `npm run build`。
+- `http://127.0.0.1:8787/agent`：Agent 调试台（无数字人，不是主站）。
+- `http://127.0.0.1:5173/`：Vite dev server（HMR，开发时用）。
 
 ## 5. 已知边界
 
