@@ -148,6 +148,7 @@ export async function runHarnessTurn({
     rounds: 0,
     finalizationCalls: 0,
     lastSearch: null,
+    bestSearch: null,
     coverage: 'zero',
     hits: [],
   };
@@ -171,13 +172,24 @@ export async function runHarnessTurn({
       error.code = 'DEADLINE_EXCEEDED';
       throw error;
     }
-    const result = await chatFn({
-      messages: [...messages, ...extraMessages],
-      tools: forceFinal ? null : modelTools(toolContext.allowedTools),
-      config,
-      forceFinal,
-      timeoutMs: Math.round(Math.max(500, Math.min(config.modelTimeoutMs, remaining))),
-    });
+    let result;
+    try {
+      result = await chatFn({
+        messages: [...messages, ...extraMessages],
+        tools: forceFinal ? null : modelTools(toolContext.allowedTools),
+        config,
+        forceFinal,
+        timeoutMs: Math.round(Math.max(500, Math.min(config.modelTimeoutMs, remaining))),
+      });
+    } catch (error) {
+      const remainingAfter = deadline - performance.now();
+      if (remainingAfter <= 1000 || error?.code === 'DEADLINE_EXCEEDED') {
+        const deadlineError = new Error('DEADLINE_EXCEEDED');
+        deadlineError.code = 'DEADLINE_EXCEEDED';
+        throw deadlineError;
+      }
+      throw error;
+    }
     toolContext.rounds += 1;
     if (forceFinal) toolContext.finalizationCalls += 1;
     addUsage(usage, result.usage);
@@ -241,7 +253,7 @@ export async function runHarnessTurn({
         const content = modelResult.message?.content ?? '';
         if (
           (stepKind === 'teach' || stepKind === 'check') &&
-          !toolContext.lastSearch
+          !toolContext.bestSearch
         ) {
           if (
             toolContext.rounds < config.maxModelRounds &&
@@ -493,12 +505,12 @@ export async function runHarnessTurn({
   }
 
   const isMaterialStep = stepKind === 'teach' || stepKind === 'check';
-  if (isMaterialStep && toolContext.lastSearch && toolContext.coverage === 'zero') {
+  if (isMaterialStep && toolContext.bestSearch && toolContext.coverage === 'zero') {
     answer = '这份资料里没讲这个点，我也不想编。要不要换一个材料或节点，或者让我用通用知识做个简短回答？';
     usedIds = [];
     warnings.push('MATERIAL_GAP');
   }
-  if (isMaterialStep && !toolContext.lastSearch) {
+  if (isMaterialStep && !toolContext.bestSearch) {
     answer = '这份资料里没讲这个点，我也不想编。要不要换一个材料或节点，或者让我用通用知识做个简短回答？';
     usedIds = [];
     warnings.push('NO_RETRIEVAL');
@@ -510,7 +522,7 @@ export async function runHarnessTurn({
       observations: {
         materials: toolContext.coverage === 'zero' ? [] : toolContext.hits,
         coverage: toolContext.coverage,
-        retrieval: toolContext.lastSearch,
+        retrieval: toolContext.bestSearch,
       },
       memory: { ...ctx.memory, recall: null },
       plan: ctx.plan,
@@ -561,12 +573,12 @@ export async function runHarnessTurn({
       harness: true,
     },
     harness,
-    retrieval: toolContext.lastSearch
+    retrieval: toolContext.bestSearch
       ? {
-          coverage: toolContext.lastSearch.coverage,
-          calibrated: toolContext.lastSearch.calibrated,
-          warnings: toolContext.lastSearch.warnings,
-          meta: toolContext.lastSearch.meta,
+          coverage: toolContext.bestSearch.coverage,
+          calibrated: toolContext.bestSearch.calibrated,
+          warnings: toolContext.bestSearch.warnings,
+          meta: toolContext.bestSearch.meta,
         }
       : null,
     materials: toolContext.coverage === 'zero' ? [] : toolContext.hits,

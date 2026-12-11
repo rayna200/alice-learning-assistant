@@ -179,9 +179,14 @@ export function compactReadResult(section, { maxChars = 4000 } = {}) {
 }
 
 export function updateContextFromSearch(context, result) {
+  const rank = { zero: 0, partial: 1, full: 2 };
+  const coverage = result.coverage ?? 'zero';
   context.lastSearch = result;
-  context.coverage = result.coverage ?? 'zero';
-  context.hits = result.hits ?? [];
+  if (rank[coverage] >= rank[context.coverage ?? 'zero']) {
+    context.bestSearch = result;
+    context.coverage = coverage;
+    context.hits = result.hits ?? [];
+  }
   for (const hit of result.hits ?? []) {
     if (hit.chunk_id) context.allowedChunks.set(hit.chunk_id, hit);
     if (hit.section_id) context.seenSectionIds.add(hit.section_id);
@@ -244,7 +249,7 @@ export function citationsForUsedIds(context, usedIds) {
 }
 
 export function fallbackCitations(context) {
-  const hits = (context.lastSearch?.hits ?? []).slice(0, 3);
+  const hits = ((context.bestSearch ?? context.lastSearch)?.hits ?? []).slice(0, 3);
   return hits.length > 0 ? buildCitations(hits, { max: 3 }) : [];
 }
 

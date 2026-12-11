@@ -17,7 +17,7 @@ import { createFakeEmbeddingProvider } from '../kb/embed.mjs';
 import { readSection } from '../kb/retrieval.mjs';
 import { getHarnessConfig } from './config.mjs';
 import { runHarnessTurn } from './loop.mjs';
-import { toolCallKey, validateToolCall } from './tools.mjs';
+import { toolCallKey, updateContextFromSearch, validateToolCall } from './tools.mjs';
 
 const MATERIAL_MD = `# RAG 与知识库
 
@@ -81,6 +81,31 @@ function finalFromToolMessages(messages) {
     }),
   };
 }
+
+test('a later zero search does not erase an earlier full result', () => {
+  const context = {
+    allowedTools: ['search_materials'],
+    seenSectionIds: new Set(),
+    allowedChunks: new Map(),
+    previousCalls: new Map(),
+    coverage: 'zero',
+    hits: [],
+  };
+  updateContextFromSearch(context, {
+    coverage: 'full',
+    hits: [{ chunk_id: 'chk_full', section_id: 'sec_full', text: 'RAG' }],
+    sections: [],
+  });
+  updateContextFromSearch(context, {
+    coverage: 'zero',
+    hits: [],
+    sections: [],
+  });
+  assert.equal(context.coverage, 'full');
+  assert.equal(context.hits.length, 1);
+  assert.equal(context.bestSearch.coverage, 'full');
+  assert.equal(context.lastSearch.coverage, 'zero');
+});
 
 test('read_section returns current section text and chunks', async () => {
   const { db } = await createHarnessFixture();
