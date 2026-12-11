@@ -691,11 +691,6 @@ export default function AgentSidebar() {
       { id: assistantId, role: 'assistant', text: '', meta: '爱丽丝 · 思考中…' },
     ]);
     window.dispatchEvent(new CustomEvent('alice:speak-reset'));
-    if (options.fromVoice) {
-      window.dispatchEvent(
-        new CustomEvent('alice:speak', { detail: { text: '我先看看你的问题，稍等。' } }),
-      );
-    }
 
     let preface = '';
     let answer = '';

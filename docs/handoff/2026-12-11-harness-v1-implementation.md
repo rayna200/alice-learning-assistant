@@ -30,6 +30,7 @@ Design: `docs/design/agent-harness-v1.md` + `agent-harness-v1-tool-specs.md`
 - `HARNESS_MODE=off`：完全走 legacy。
 - `HARNESS_MODE=dry_run`：生成 Workcard 并写 `turn_events`，不调用 harness，返回 legacy。
 - `HARNESS_MODE=on`：`explain/check/chat` 走 harness；quiz/interview/review/plan/command 保持原流程。
+- quiz/review/interview 模式只在显式“开始测验/开始复习/开始模拟面试”时启动评估；闲聊/提问不会被拉进题目。
 - 模型可见工具只有 `search_materials`、`read_section`。
 - 统一 registry 已登记 8 个程序绑定工具（`model_visible:false`）：`generate_quiz`、`score_quiz_answer`、`record_quiz_attempt`、`advance_question`、`recall_memory`、`remember`、`get_plan`、`propose_plan_change`；agent 不能调用，程序通过同一个 `executeTool` 调用。
 - 评分/记录已拆开：`score_quiz_answer` 只打分，`record_quiz_attempt` 写不可变 attempt；评分失败不记录、不推进。
@@ -51,6 +52,7 @@ Design: `docs/design/agent-harness-v1.md` + `agent-harness-v1-tool-specs.md`
 - 客户端用 Web Audio 采集 PCM，降采样到 16kHz mono，编码 WAV，`POST /api/asr`。
 - 服务端 `server/providers/mimo-asr.mjs` 调 MiMo `mimo-v2.5-asr`（`api-key` + Bearer；wav/mp3，base64 ≤10MB）。
 - 识别文本通过 `alice:voice-text` 事件进入 `AgentSidebar.send()`，走现有回合/TTS。
+- TTS 播放使用 24kHz AudioContext（与 Breezeblue PCM 一致），首包 350ms、chunk 合并 200ms，减少边界爆音/卡顿；不再自动播重复 preface。
 - 静音/过短/纯语气词过滤，避免把“嗯”当成问题。
 - 当前是**点击开始/结束**，不是连续 VAD 会话；连续语音仍属于下一步。
 

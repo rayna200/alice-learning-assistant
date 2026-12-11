@@ -57,8 +57,31 @@ function downsampleBuffer(buffer: Float32Array, inputRate: number, outputRate = 
   return result;
 }
 
-function encodeWav(samples: Float32Array, sampleRate = 16000): Blob {
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
+function createPlaybackContext(): AudioContext {
+  try {
+    return new AudioContext({ sampleRate: 24000 });
+  } catch {
+    return new AudioContext();
+  }
+}
+
+function resampleLinear(samples: Float32Array, fromRate: number, toRate: number): Float32Array {
+  if (fromRate === toRate) return samples;
+  const ratio = toRate / fromRate;
+  const length = Math.max(1, Math.round(samples.length * ratio));
+  const result = new Float32Array(length);
+  for (let index = 0; index < length; index += 1) {
+    const position = index / ratio;
+    const base = Math.floor(position);
+    const fraction = position - base;
+    const left = samples[Math.min(base, samples.length - 1)] ?? 0;
+    const right = samples[Math.min(base + 1, samples.length - 1)] ?? left;
+    result[index] = left + (right - left) * fraction;
+  }
+  return result;
+}
+
+function encodeWav(samples: Float32Array, sampleRate = 16000): Blob {  const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
   const writeString = (offset: number, value: string) => {
     for (let index = 0; index < value.length; index += 1) {
@@ -278,7 +301,7 @@ export default function AliceViewer() {
   useEffect(() => {
     let disposed = false;
     const warmup = () => {
-      if (!audioContextRef.current) audioContextRef.current = new AudioContext();
+      if (!audioContextRef.current) audioContextRef.current = createPlaybackContext();
       if (audioContextRef.current.state === 'suspended') void audioContextRef.current.resume();
     };
     window.addEventListener('pointerdown', warmup, { once: true });
@@ -406,7 +429,7 @@ export default function AliceViewer() {
       if (!item.fetchStarted) startFetch(item, generation);
       pumpPrefetch();
 
-      const ctx = audioContextRef.current ?? new AudioContext();
+      const ctx = audioContextRef.current ?? createPlaybackContext();
       audioContextRef.current = ctx;
       if (ctx.state === 'suspended') await ctx.resume();
 
@@ -465,16 +488,17 @@ export default function AliceViewer() {
         }
 
         let samples = item.chunks.shift()!;
-        // 网络 chunk 可能很小；合并到 ~120ms 再调度，减少 source 切换和间隙。
-        while (samples.length < 24000 * 0.12 && item.chunks.length > 0) {
+        // 网络 chunk 可能很小；合并到 ~200ms 再调度，减少 source 切换和间隙。
+        while (samples.length < 24000 * 0.2 && item.chunks.length > 0) {
           const next = item.chunks.shift()!;
           const merged = new Float32Array(samples.length + next.length);
           merged.set(samples);
           merged.set(next, samples.length);
           samples = merged;
         }
-        const buffer = ctx.createBuffer(1, samples.length, 24000);
-        buffer.copyToChannel(samples, 0);
+        const bufferSamples = resampleLinear(samples, 24000, ctx.sampleRate);
+        const buffer = ctx.createBuffer(1, bufferSamples.length, ctx.sampleRate);
+        buffer.copyToChannel(bufferSamples, 0);
         const source = ctx.createBufferSource();
         source.buffer = buffer;
         source.connect(analyser);
