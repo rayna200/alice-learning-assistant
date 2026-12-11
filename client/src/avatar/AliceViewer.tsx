@@ -27,6 +27,77 @@ const EXPRESSION_WEIGHTS: Record<ExpressionName, Record<string, number>> = {
   happy: { happy: 0.45, relaxed: 0.15 },
 };
 
+function mergeAudioChunks(chunks: Float32Array[]): Float32Array {
+  const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const result = new Float32Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return result;
+}
+
+function downsampleBuffer(buffer: Float32Array, inputRate: number, outputRate = 16000): Float32Array {
+  if (outputRate >= inputRate) return buffer;
+  const ratio = inputRate / outputRate;
+  const length = Math.max(1, Math.round(buffer.length / ratio));
+  const result = new Float32Array(length);
+  for (let index = 0; index < length; index += 1) {
+    const start = Math.round(index * ratio);
+    const end = Math.min(buffer.length, Math.round((index + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let cursor = start; cursor < end; cursor += 1) {
+      sum += buffer[cursor];
+      count += 1;
+    }
+    result[index] = count > 0 ? sum / count : 0;
+  }
+  return result;
+}
+
+function encodeWav(samples: Float32Array, sampleRate = 16000): Blob {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeString = (offset: number, value: string) => {
+    for (let index = 0; index < value.length; index += 1) {
+      view.setUint8(offset + index, value.charCodeAt(index));
+    }
+  };
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  let offset = 44;
+  for (const sample of samples) {
+    const clamped = Math.max(-1, Math.min(1, sample));
+    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+type RecorderState = {
+  stream: MediaStream;
+  context: AudioContext;
+  source: MediaStreamAudioSourceNode;
+  processor: ScriptProcessorNode;
+  gain: GainNode;
+  chunks: Float32Array[];
+  sampleRate: number;
+  timer: number;
+};
+
 export default function AliceViewer() {
   const mountRef = useRef<HTMLDivElement>(null);
   const vrmRef = useRef<VRM | null>(null);
@@ -43,6 +114,10 @@ export default function AliceViewer() {
   const [status, setStatus] = useState('正在加载爱丽丝…');
   const [expression, setExpression] = useState<ExpressionName>('neutral');
   const [micNote, setMicNote] = useState('');
+  const [micError, setMicError] = useState('');
+  const [recording, setRecording] = useState(false);
+  const [asrBusy, setAsrBusy] = useState(false);
+  const recorderRef = useRef<RecorderState | null>(null);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -552,6 +627,138 @@ export default function AliceViewer() {
     };
   }, []);
 
+  useEffect(() => {
+    return () => {
+      const recorder = recorderRef.current;
+      recorderRef.current = null;
+      if (!recorder) return;
+      window.clearTimeout(recorder.timer);
+      try {
+        recorder.processor.disconnect();
+        recorder.source.disconnect();
+        recorder.gain.disconnect();
+      } catch {
+        // already disconnected
+      }
+      for (const track of recorder.stream.getTracks()) track.stop();
+      void recorder.context.close().catch(() => {});
+    };
+  }, []);
+
+  const stopListening = async () => {
+    const recorder = recorderRef.current;
+    if (!recorder) return;
+    recorderRef.current = null;
+    window.clearTimeout(recorder.timer);
+    setRecording(false);
+    try {
+      recorder.processor.disconnect();
+      recorder.source.disconnect();
+      recorder.gain.disconnect();
+    } catch {
+      // already disconnected
+    }
+    for (const track of recorder.stream.getTracks()) track.stop();
+    const samples = mergeAudioChunks(recorder.chunks);
+    const inputRate = recorder.sampleRate;
+    await recorder.context.close().catch(() => {});
+    setStatus('爱丽丝在这儿');
+
+    if (samples.length < inputRate * 0.3) {
+      setMicNote('太短了，再说一次。');
+      return;
+    }
+    let peak = 0;
+    for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+    if (peak < 0.008) {
+      setMicNote('没听到声音，再说一次。');
+      return;
+    }
+
+    setAsrBusy(true);
+    setMicError('');
+    setStatus('爱丽丝正在识别…');
+    setMicNote('正在识别…');
+    try {
+      const wav = encodeWav(downsampleBuffer(samples, inputRate, 16000), 16000);
+      const form = new FormData();
+      form.append('audio', wav, 'speech.wav');
+      const response = await fetch('/api/asr', { method: 'POST', body: form });
+      const data = (await response.json().catch(() => ({}))) as {
+        text?: string;
+        message?: string;
+      };
+      if (!response.ok) throw new Error(data.message || `语音识别失败 (${response.status})`);
+      const text = String(data.text ?? '').trim();
+      if (!text) throw new Error('没有识别到文字');
+      if (/^[嗯啊哦呃唉诶。，！？、\s]+$/u.test(text)) {
+        setMicNote('没听清，再说一次。');
+        setStatus('爱丽丝在这儿');
+        return;
+      }
+      setMicNote(`你说：${text}`);
+      setStatus('爱丽丝在这儿');
+      window.dispatchEvent(new CustomEvent('alice:voice-text', { detail: { text } }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setMicError(message);
+      setMicNote(`识别失败：${message}`);
+      setStatus('爱丽丝在这儿');
+    } finally {
+      setAsrBusy(false);
+    }
+  };
+
+  const startListening = async () => {
+    if (recording || asrBusy) return;
+    setMicError('');
+    setMicNote('正在听…再点一次结束');
+    window.dispatchEvent(new CustomEvent('alice:speak-reset'));
+    setStatus('爱丽丝正在听…');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: true,
+        },
+      });
+      const context = new AudioContext();
+      await context.resume();
+      const source = context.createMediaStreamSource(stream);
+      const processor = context.createScriptProcessor(4096, 1, 1);
+      const gain = context.createGain();
+      gain.gain.value = 0;
+      const chunks: Float32Array[] = [];
+      processor.onaudioprocess = (event) => {
+        chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+      };
+      source.connect(processor);
+      processor.connect(gain);
+      gain.connect(context.destination);
+      const timer = window.setTimeout(() => {
+        void stopListening();
+      }, 60000);
+      recorderRef.current = {
+        stream,
+        context,
+        source,
+        processor,
+        gain,
+        chunks,
+        sampleRate: context.sampleRate,
+        timer,
+      };
+      setRecording(true);
+    } catch (error) {
+      setRecording(false);
+      setStatus('爱丽丝在这儿');
+      const message = error instanceof Error ? error.message : String(error);
+      setMicError(`无法打开麦克风：${message}`);
+      setMicNote('麦克风不可用，请检查浏览器权限。');
+    }
+  };
+
   const applyExpression = (name: ExpressionName) => {
     const vrm = vrmRef.current;
     if (!vrm?.expressionManager) return;
@@ -584,14 +791,20 @@ export default function AliceViewer() {
           </button>
         ))}
         <button
-          className="mic"
-          onClick={() => setMicNote(micNote ? '' : '语音链路下一步接入：点这里开始说话，再点一次结束。')}
+          className={`mic ${recording ? 'recording' : ''}`}
+          disabled={asrBusy}
+          aria-pressed={recording}
+          onClick={() => {
+            if (asrBusy) return;
+            if (recording) void stopListening();
+            else void startListening();
+          }}
         >
-          点击说话
+          {asrBusy ? '识别中…' : recording ? '正在听…' : '点击说话'}
         </button>
       </div>
 
-      {micNote && <p className="mic-note">{micNote}</p>}
+      {micNote && <p className={`mic-note ${micError ? 'error' : ''}`}>{micNote}</p>}
 
       <footer className="credit">Avatar: 爱丽丝 by rayna · VRM 1.0</footer>
     </div>

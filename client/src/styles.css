@@ -113,6 +113,31 @@ body {
   background: #c97f5f;
 }
 
+.controls .mic.recording {
+  background: #b5583c;
+  border-color: #9d4932;
+  animation: mic-pulse 1.2s ease-in-out infinite;
+}
+
+.controls .mic:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+@keyframes mic-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(181, 88, 60, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(181, 88, 60, 0);
+  }
+}
+
+.mic-note.error {
+  background: rgba(150, 58, 44, 0.9);
+}
+
 .mic-note {
   position: absolute;
   top: 118px;

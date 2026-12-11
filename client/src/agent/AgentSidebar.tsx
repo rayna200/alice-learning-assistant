@@ -589,6 +589,15 @@ export default function AgentSidebar() {
   }, []);
 
   useEffect(() => {
+    const onVoice = (event: Event) => {
+      const text = (event as CustomEvent<{ text?: string }>).detail?.text?.trim();
+      if (text) void send(text);
+    };
+    window.addEventListener('alice:voice-text', onVoice);
+    return () => window.removeEventListener('alice:voice-text', onVoice);
+  }, [busy, unitId]);
+
+  useEffect(() => {
     const active = materials.some(
       (material) =>
         material.ingest_status === 'running' ||

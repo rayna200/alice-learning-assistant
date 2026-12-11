@@ -45,6 +45,15 @@ Design: `docs/design/agent-harness-v1.md` + `agent-harness-v1-tool-specs.md`
 - `chat` 若包含材料引用词（材料/资料/笔记/课件/章节/那一节/展开/细节/RAG/检索/知识库），程序提升为 `teach`。
 - 客户端在 harness `on` 时走 `POST /turns` 非流式；legacy/off 走 `/turns/stream`。
 
+### 2.1 语音输入 v1（push-to-talk）
+
+- 点击「点击说话」开始录音，再点一次结束；最长 60s 自动结束。
+- 客户端用 Web Audio 采集 PCM，降采样到 16kHz mono，编码 WAV，`POST /api/asr`。
+- 服务端 `server/providers/mimo-asr.mjs` 调 MiMo `mimo-v2.5-asr`（`api-key` + Bearer；wav/mp3，base64 ≤10MB）。
+- 识别文本通过 `alice:voice-text` 事件进入 `AgentSidebar.send()`，走现有回合/TTS。
+- 静音/过短/纯语气词过滤，避免把“嗯”当成问题。
+- 当前是**点击开始/结束**，不是连续 VAD 会话；连续语音仍属于下一步。
+
 ## 3. 验证
 
 - `npm test`：**30/30 通过**（新增 8 个 harness 测试）。

@@ -47,6 +47,7 @@ import {
 } from './kb/retrieval.mjs';
 import { runTurn } from './agent.mjs';
 import { getHarnessConfig } from './harness/config.mjs';
+import { getAsrConfig, transcribeAudio } from './providers/mimo-asr.mjs';
 
 const PORT = Number(process.env.AGENT_PORT ?? 8787);
 const HOST = '127.0.0.1';
@@ -57,6 +58,7 @@ await mkdir(ARTIFACT_DIR, { recursive: true });
 
 const db = openDb();
 const harnessConfig = getHarnessConfig(process.env);
+const asrConfig = getAsrConfig();
 const embeddingConfig = loadEmbeddingConfig(process.env);
 const retrievalConfig = getRetrievalConfig(process.env);
 const rerankConfig = getRerankConfig(process.env);
@@ -67,7 +69,12 @@ const consoleHtml = readFileSync(new URL('./console.html', import.meta.url), 'ut
 const app = Fastify({ logger: false });
 await app.register(multipart, { limits: { fileSize: 100 * 1024 * 1024, files: 40 } });
 if (HAS_DIST) {
-  await app.register(fastifyStatic, { root: DIST_DIR, prefix: '/', wildcard: false });
+  await app.register(fastifyStatic, {
+    root: DIST_DIR,
+    prefix: '/',
+    wildcard: true,
+    index: ['index.html'],
+  });
 }
 app.addHook('onClose', async () => {
   ingestWorker.stop();
@@ -106,6 +113,7 @@ app.get('/api/health', async () => {
       read_timeout_ms: harnessConfig.readTimeoutMs,
       turn_deadline_ms: harnessConfig.turnDeadlineMs,
     },
+    asr: asrConfig,
     retrieval: {
       embedding_version: activeEmbedding?.version ?? null,
       calibrated: Boolean(calibration),
@@ -117,6 +125,66 @@ app.get('/api/health', async () => {
 });
 
 app.get('/api/materials', async () => ({ materials: listMaterials(db) }));
+
+app.post('/api/asr', async (req, reply) => {
+  if (!asrConfig.enabled) {
+    return reply.code(503).send({ code: 'ASR_NOT_CONFIGURED', message: 'MIMO_ASR_KEY / MIMO_API_KEY missing' });
+  }
+  let buffer = null;
+  let filename = 'speech.wav';
+  try {
+    for await (const part of req.parts()) {
+      if (part.type !== 'file') continue;
+      filename = part.filename || filename;
+      buffer = await part.toBuffer();
+      break;
+    }
+  } catch (error) {
+    return reply.code(413).send({
+      code: 'ASR_UPLOAD_FAILED',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+  if (!buffer || buffer.length === 0) {
+    return reply.code(400).send({ code: 'ASR_EMPTY_AUDIO', message: 'audio file is required' });
+  }
+  if (buffer.length > 7_500_000) {
+    return reply.code(413).send({
+      code: 'ASR_AUDIO_TOO_LARGE',
+      message: 'audio is too large (max ~7.5MB raw / 10MB base64)',
+    });
+  }
+  const ext = extname(filename).toLowerCase();
+  if (!['.wav', '.mp3'].includes(ext)) {
+    return reply.code(400).send({
+      code: 'ASR_UNSUPPORTED_FORMAT',
+      message: 'only wav and mp3 are supported',
+    });
+  }
+  try {
+    const result = await transcribeAudio({
+      buffer,
+      format: ext === '.mp3' ? 'mp3' : 'wav',
+      language: asrConfig.language,
+    });
+    return { ok: true, ...result };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith('ASR_NOT_CONFIGURED')) {
+      return reply.code(503).send({ code: 'ASR_NOT_CONFIGURED', message });
+    }
+    if (message.startsWith('ASR_AUDIO_TOO_LARGE')) {
+      return reply.code(413).send({ code: 'ASR_AUDIO_TOO_LARGE', message });
+    }
+    if (message.startsWith('ASR_EMPTY')) {
+      return reply.code(422).send({ code: 'ASR_EMPTY_RESULT', message });
+    }
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      return reply.code(504).send({ code: 'ASR_TIMEOUT', message });
+    }
+    return reply.code(502).send({ code: 'ASR_FAILED', message });
+  }
+});
 
 app.get('/api/library/tree', async () => ({ collections: getLibraryTree(db) }));
 
