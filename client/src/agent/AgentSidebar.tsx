@@ -591,11 +591,11 @@ export default function AgentSidebar() {
   useEffect(() => {
     const onVoice = (event: Event) => {
       const text = (event as CustomEvent<{ text?: string }>).detail?.text?.trim();
-      if (text) void send(text);
+      if (text) void send(text, { fromVoice: true });
     };
     window.addEventListener('alice:voice-text', onVoice);
     return () => window.removeEventListener('alice:voice-text', onVoice);
-  }, [busy, unitId]);
+  }, [busy, unitId, harnessMode]);
 
   useEffect(() => {
     const active = materials.some(
@@ -680,7 +680,7 @@ export default function AgentSidebar() {
     }
   }
 
-  async function send(text: string) {
+  async function send(text: string, options: { fromVoice?: boolean } = {}) {
     if (busy || !unitId || !text.trim()) return;
     setBusy(true);
     const userId = `u-${Date.now()}`;
@@ -691,6 +691,11 @@ export default function AgentSidebar() {
       { id: assistantId, role: 'assistant', text: '', meta: '爱丽丝 · 思考中…' },
     ]);
     window.dispatchEvent(new CustomEvent('alice:speak-reset'));
+    if (options.fromVoice) {
+      window.dispatchEvent(
+        new CustomEvent('alice:speak', { detail: { text: '我先看看你的问题，稍等。' } }),
+      );
+    }
 
     let preface = '';
     let answer = '';
@@ -801,7 +806,9 @@ export default function AgentSidebar() {
       const spoken = result.speech?.trim();
       if (spoken) {
         window.dispatchEvent(
-          new CustomEvent('alice:speak', { detail: { text: spoken, affect: result.affect } }),
+          new CustomEvent(options.fromVoice ? 'alice:speak-sentence' : 'alice:speak', {
+            detail: { text: spoken, affect: result.affect },
+          }),
         );
       }
     };

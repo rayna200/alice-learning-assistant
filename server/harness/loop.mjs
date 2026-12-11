@@ -62,6 +62,14 @@ function historyMessages(recentTurns) {
 }
 
 function systemPrompt(workcard) {
+  if (workcard.step.kind === 'chat') {
+    return [
+      '你是爱丽丝，一位二次元风格的中文 AI 学习搭子。',
+      '本步骤是闲聊：不使用工具，不需要检索。',
+      `当前只读上下文：${JSON.stringify(workcard.context_snapshot)}`,
+      '直接用中文回答 1-3 句；不要输出 JSON，不要提 chunk、工具或内部字段。',
+    ].join('\n');
+  }
   const tools = workcard.allowed_tools.length > 0
     ? workcard.allowed_tools.join('、')
     : '（本步骤不使用工具）';
@@ -437,7 +445,7 @@ export async function runHarnessTurn({
   }
 
   let parsed = parseFinalContent(finalContent);
-  if (!parsed && finalContent) {
+  if (!parsed && finalContent && stepKind !== 'chat') {
     try {
       const repaired = await callModel({
         forceFinal: true,
@@ -455,7 +463,9 @@ export async function runHarnessTurn({
 
   let answer = '';
   let usedIds = [];
-  if (parsed) {
+  if (stepKind === 'chat') {
+    answer = String(parsed?.answer ?? finalContent ?? '').trim();
+  } else if (parsed) {
     answer = typeof parsed.answer === 'string' ? parsed.answer.trim() : '';
     const normalized = normalizedUsedIds(parsed, toolContext);
     usedIds = normalized.ids.filter((id) => toolContext.allowedChunks.has(id));

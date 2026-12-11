@@ -4,28 +4,35 @@ const KNOWLEDGE_RE = /什么是|是什么|为什么|如何|怎么|解释|区别|
 export function route(userText) {
   const text = userText.trim();
   if (/跳过|换一题|下一题|重复|再说一遍|停止|别说了/.test(text)) {
-    return { phase: 'command', reason: 'keyword:command', needsKnowledge: false };
+    return { phase: 'command', reason: 'keyword:command', needsKnowledge: false, startAssessment: false };
+  }
+  if (/开始模拟面试|开始面试|模拟面试/.test(text)) {
+    return { phase: 'interview', reason: 'keyword:start:interview', needsKnowledge: false, startAssessment: true };
+  }
+  if (/开始复习/.test(text)) {
+    return { phase: 'review', reason: 'keyword:start:review', needsKnowledge: false, startAssessment: true };
   }
   if (/考考我|测验|出题|做题/.test(text)) {
-    return { phase: 'quiz', reason: 'keyword:quiz', needsKnowledge: false };
+    return { phase: 'quiz', reason: 'keyword:quiz', needsKnowledge: false, startAssessment: true };
   }
   if (/计划|今天|本周|安排/.test(text)) {
-    return { phase: 'plan', reason: 'keyword:plan', needsKnowledge: false };
+    return { phase: 'plan', reason: 'keyword:plan', needsKnowledge: false, startAssessment: false };
   }
   if (/上次|卡住|记得|忘|复习/.test(text)) {
-    return { phase: 'review', reason: 'keyword:review', needsKnowledge: false };
+    return { phase: 'review', reason: 'keyword:review', needsKnowledge: false, startAssessment: false };
   }
   if (/检查|我说一遍|复述/.test(text)) {
-    return { phase: 'check', reason: 'keyword:check', needsKnowledge: true };
+    return { phase: 'check', reason: 'keyword:check', needsKnowledge: true, startAssessment: false };
   }
   if (KNOWLEDGE_RE.test(text)) {
-    return { phase: 'explain', reason: 'keyword:explain', needsKnowledge: true };
+    return { phase: 'explain', reason: 'keyword:explain', needsKnowledge: true, startAssessment: false };
   }
   const compact = text.replace(/\s+/gu, '');
   return {
     phase: 'chat',
     reason: 'fallback:chat',
     needsKnowledge: /[?？]/u.test(text) && compact.length >= 6,
+    startAssessment: false,
   };
 }
 

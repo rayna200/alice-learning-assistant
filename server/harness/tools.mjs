@@ -459,6 +459,22 @@ export function executeRead(db, sectionId, { maxChars = 4000 } = {}) {
   return readSection(db, sectionId, { maxChars });
 }
 
+function withTimeout(factory, ms, code) {
+  let timer;
+  return Promise.race([
+    Promise.resolve().then(factory),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error(code);
+        error.code = code;
+        reject(error);
+      }, ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 export async function executeTool({ name, args, context }) {
   const entry = REGISTRY.get(name);
   if (!entry) {
@@ -492,7 +508,14 @@ export async function executeTool({ name, args, context }) {
     return { ok: true, result: section };
   }
 
-  return { ok: true, result: await entry.handler({ args: validation.args, context }) };
+  return {
+    ok: true,
+    result: await withTimeout(
+      () => entry.handler({ args: validation.args, context }),
+      entry.timeoutMs ?? 10000,
+      'TOOL_TIMEOUT',
+    ),
+  };
 }
 
 export function citationsForUsedIds(context, usedIds) {

@@ -183,8 +183,7 @@ export async function runTurn(db, {
     phase = activeQuestion.mode ?? 'quiz';
   } else if (
     ['quiz', 'interview', 'review'].includes(sessionMode) &&
-    routed.phase !== 'command' &&
-    routed.phase !== 'plan'
+    routed.startAssessment
   ) {
     phase = sessionMode;
   }
@@ -215,10 +214,7 @@ export async function runTurn(db, {
 
   const harnessConfig = getHarnessConfig();
   const observations = {};
-  const harnessEligible =
-    harnessPhaseSupported(phase) &&
-    !activeQuestion &&
-    !['quiz', 'interview', 'review'].includes(sessionMode);
+  const harnessEligible = harnessPhaseSupported(phase) && !activeQuestion;
   let harnessComposed = null;
 
   if (harnessEligible && harnessConfig.mode !== 'off') {
@@ -400,6 +396,7 @@ export async function runTurn(db, {
     }
   } else if (
     ['quiz', 'interview', 'review'].includes(phase) &&
+    (activeQuestion || routed.startAssessment) &&
     !(sessionMode === 'explain' && phase === 'review' && !activeQuestion)
   ) {
     if (sessionMode === 'explain') {

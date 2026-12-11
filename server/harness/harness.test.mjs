@@ -166,6 +166,46 @@ test('program-bound tools require program invocation and share the registry', as
   db.close();
 });
 
+test('chat step accepts plain text without JSON repair', async () => {
+  const { db, provider, turnId, ctx } = await createHarnessFixture();
+  const config = {
+    ...getHarnessConfig({ MIMO_API_KEY: 'test', HARNESS_MODE: 'on' }),
+    maxToolCalls: 3,
+    maxModelRounds: 3,
+    turnDeadlineMs: 5000,
+  };
+  const chatFn = async () => ({
+    message: { role: 'assistant', content: '你好呀，今天想聊点什么？' },
+    usage: null,
+    model: 'fake',
+    latency_ms: 1,
+  });
+  const trace = { phase: 'chat', preface: '', steps: [], events: [], elapsed_ms: 0 };
+  const result = await runHarnessTurn({
+    db,
+    turnId,
+    unit: ctx.unit,
+    conversation: ctx.conversation,
+    ctx,
+    userText: '你好，先聊两句',
+    phase: 'chat',
+    routed: { phase: 'chat', needsKnowledge: false, startAssessment: false },
+    sessionMode: 'explain',
+    embeddingProvider: provider,
+    retrievalConfig: null,
+    reranker: null,
+    trace,
+    config,
+    chatFn,
+  });
+  assert.equal(result.answer, '你好呀，今天想聊点什么？');
+  assert.equal(result.citations.length, 0);
+  assert.equal(result.harness.step_kind, 'chat');
+  assert.equal(result.harness.rounds, 1);
+  assert.equal(result.harness.finalization_calls, 0);
+  db.close();
+});
+
 test('workcard injects plan, memory and quiz progress as read-only context', () => {
   const card = buildWorkcard({
     unit: {

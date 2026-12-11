@@ -442,10 +442,10 @@ export default function AliceViewer() {
           continue;
         }
 
-        // 第一块音频先攒 ~200ms，避免网络抖动时一开口就断。
+        // 第一块音频先攒 ~350ms，避免网络抖动时一开口就断。
         // 预取完成的句子通常已超过这个量，不会额外等待。
         if (!scheduled && !item.done) {
-          while (bufferedSamples(item) < 24000 * 0.2) {
+          while (bufferedSamples(item) < 24000 * 0.35) {
             if (
               item.done ||
               item.error ||
@@ -464,7 +464,15 @@ export default function AliceViewer() {
           }
         }
 
-        const samples = item.chunks.shift()!;
+        let samples = item.chunks.shift()!;
+        // 网络 chunk 可能很小；合并到 ~120ms 再调度，减少 source 切换和间隙。
+        while (samples.length < 24000 * 0.12 && item.chunks.length > 0) {
+          const next = item.chunks.shift()!;
+          const merged = new Float32Array(samples.length + next.length);
+          merged.set(samples);
+          merged.set(next, samples.length);
+          samples = merged;
+        }
         const buffer = ctx.createBuffer(1, samples.length, 24000);
         buffer.copyToChannel(samples, 0);
         const source = ctx.createBufferSource();
@@ -472,7 +480,7 @@ export default function AliceViewer() {
         source.connect(analyser);
         const now = ctx.currentTime;
         const cursor = playbackCursorRef.current;
-        const startAt = Math.max(now + 0.02, cursor > now ? cursor : now + 0.02);
+        const startAt = Math.max(now + 0.08, cursor > now ? cursor : now + 0.08);
         source.start(startAt);
         playbackCursorRef.current = startAt + buffer.duration;
         lastSource = source;
