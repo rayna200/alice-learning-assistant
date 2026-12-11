@@ -328,6 +328,8 @@ Workcard 是程序生成的、只描述**当前步骤**的 JSON。模型不看�
 
 **不进 harness 的工具**：`search_web`（ADR-0001 延期）、fixture `start_quiz` / `start_interview`、关键词 `score_answer`、管理面 upload/reingest/delete/restore/setRole、retrieval preview、TTS、judge。
 
+**统一 registry（2026-12-11 实现）**：10 个工具都登记在 `server/harness/tools.mjs`；`model_tools()` 只暴露 `model_visible:true` 的 2 个检索工具；8 个程序绑定工具由程序通过同一个 `executeTool` 调用，模型不可见。
+
 ### 5.3 明确边界（不和稀泥）
 
 - 模型**不能**调用 `generate_quiz`、`score_quiz_answer`、`record_quiz_attempt`、`advance_question`、`remember`、`propose_plan_change`、`get_plan`、`recall_memory`。

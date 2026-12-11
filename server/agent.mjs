@@ -19,22 +19,16 @@ import { buildCitations } from './kb/retrieval.mjs';
 import { getHarnessConfig, harnessPhaseSupported, harnessStepKind } from './harness/config.mjs';
 import { runHarnessTurn } from './harness/loop.mjs';
 import { buildWorkcard } from './harness/workcard.mjs';
+import { executeTool } from './harness/tools.mjs';
 import {
-  getPlan,
-  recall,
-  remember,
   searchMaterials,
   updatePlan,
 } from './tools.mjs';
 import {
-  advanceQuizSession,
-  createGroundedQuizSession,
   currentQuestion,
   getExistingQuizSession,
   markQuizSessionStale,
   quizQuestionIsStale,
-  scoreQuizQuestion,
-  skipQuizQuestion,
 } from './quiz.mjs';
 
 function eventPayload(trace) {
@@ -237,6 +231,7 @@ export async function runTurn(db, {
         userText,
         stepKind,
         config: harnessConfig,
+        ctx,
       });
       addEvent(db, { turnId, type: 'workcard', payload: workcard });
       trace.events.push({ type: 'workcard', step_kind: stepKind, tools: workcard.allowed_tools });
@@ -312,9 +307,33 @@ export async function runTurn(db, {
     }
   }
 
+  async function callProgram(name, args, options = {}) {
+    return callTool(
+      name,
+      args,
+      async () => {
+        const result = await executeTool({
+          name,
+          args,
+          context: {
+            programInvocation: true,
+            db,
+            unit,
+            conversation,
+            ctx,
+            config: harnessConfig,
+          },
+        });
+        if (!result.ok) throw new Error(result.message);
+        return result.result;
+      },
+      options,
+    );
+  }
+
   if (!harnessComposed) {
   if (phase === 'plan') {
-    observations.plan = await callTool('get_plan', { range: 'today' }, () => getPlan({ db, range: 'today' }));
+    observations.plan = await callProgram('get_plan', { range: 'today' });
     if (observations.plan) observations.plan = { items: observations.plan };
   } else if (phase === 'command') {
     const action = /停止|别说了/.test(userText)
@@ -330,10 +349,18 @@ export async function runTurn(db, {
       observations.activeQuestion = null;
     } else if (action === 'skip') {
       if (activeQuestion?.session_id && activeQuestion?.question_id) {
-        const skipped = await callTool(
-          'score_answer',
-          { question_id: activeQuestion.question_id, answer: '跳过' },
-          () => skipQuizQuestion(db, { questionId: activeQuestion.question_id }),
+        const skipped = await callProgram(
+          'record_quiz_attempt',
+          {
+            question_id: activeQuestion.question_id,
+            user_answer: '跳过',
+            score: 0,
+            band: 'skipped',
+            missing_points: [],
+            feedback: '这题先跳过。',
+            model: 'rule:skipped',
+            latency_ms: 0,
+          },
           {
             traceResult: (result) => ({
               question_id: result.question.id,
@@ -347,7 +374,10 @@ export async function runTurn(db, {
           clearActiveQuestion(db, unitId);
           const session = getQuizSession(db, activeQuestion.session_id);
           const nextIndex = (session?.current_index ?? activeQuestion.index) + 1;
-          const updated = advanceQuizSession(db, activeQuestion.session_id, nextIndex);
+          const updated = await callProgram('advance_question', {
+            session_id: activeQuestion.session_id,
+            next_index: nextIndex,
+          });
           const next = currentQuestion(updated);
           if (next) {
             const active = toActiveQuestion(next, activeQuestion.session_id, sessionMode);
@@ -383,16 +413,15 @@ export async function runTurn(db, {
       clearActiveQuestion(db, unitId);
       observations.quizError = '这道题的来源材料已更新，旧题作废；再发一次“考考我”会按新材料重新出题。';
     } else if (activeQuestion?.session_id && activeQuestion?.question_id) {
-      const scored = await callTool(
-        'score_answer',
+      const scored = await callProgram(
+        'score_quiz_answer',
         { question_id: activeQuestion.question_id, answer: userText },
-        () => scoreQuizQuestion(db, { questionId: activeQuestion.question_id, answer: userText }),
         {
           traceResult: (result) => ({
             question_id: result.question.id,
-            band: result.attempt.band,
-            score: result.attempt.score,
-            missing_points: result.attempt.missing_points,
+            band: result.draft.band,
+            score: result.draft.score,
+            missing_points: result.draft.missingPoints,
           }),
         },
       );
@@ -400,15 +429,43 @@ export async function runTurn(db, {
         observations.quizError = '评分暂不可用（DeepSeek/网络），这题保留，稍后可以重答。';
         observations.activeQuestion = activeQuestion;
       } else {
+        const recorded = await callProgram(
+          'record_quiz_attempt',
+          {
+            question_id: activeQuestion.question_id,
+            user_answer: userText,
+            score: scored.draft.score,
+            band: scored.draft.band,
+            missing_points: scored.draft.missingPoints,
+            feedback: scored.draft.feedback,
+            model: scored.draft.model,
+            latency_ms: scored.draft.latencyMs,
+          },
+          {
+            traceResult: (result) => ({
+              question_id: result.question.id,
+              band: result.attempt.band,
+              score: result.attempt.score,
+              missing_points: result.attempt.missing_points,
+            }),
+          },
+        );
+        if (!recorded) {
+          observations.quizError = '评分已算出，但记录 attempt 失败；这题保留，稍后重试。';
+          observations.activeQuestion = activeQuestion;
+        } else {
         clearActiveQuestion(db, unitId);
-        observations.quizAttempt = scored.attempt;
+        observations.quizAttempt = recorded.attempt;
         observations.quizPublic = scored.question.public;
         observations.activeQuestion = null;
         observations.quizSourceChunks = scored.source_chunks;
 
         const session = getQuizSession(db, activeQuestion.session_id);
         const nextIndex = (session?.current_index ?? activeQuestion.index) + 1;
-        const updated = advanceQuizSession(db, activeQuestion.session_id, nextIndex);
+        const updated = await callProgram('advance_question', {
+          session_id: activeQuestion.session_id,
+          next_index: nextIndex,
+        });
         const next = currentQuestion(updated);
         if (next) {
           const active = toActiveQuestion(next, activeQuestion.session_id, sessionMode);
@@ -419,7 +476,7 @@ export async function runTurn(db, {
           observations.quizComplete = true;
         }
 
-        if (scored.attempt.band === 'half' || scored.attempt.band === 'off_topic') {
+        if (recorded.attempt.band === 'half' || recorded.attempt.band === 'off_topic') {
           observations.quizMaterials = scored.source_chunks.map((chunk) => ({
             material_id: chunk.material_id,
             material_title: chunk.material_title,
@@ -428,47 +485,34 @@ export async function runTurn(db, {
             page: chunk.page,
             text: chunk.text,
           }));
-          const weak = scored.attempt.missing_points.length
-            ? scored.attempt.missing_points
+          const weak = recorded.attempt.missing_points.length
+            ? recorded.attempt.missing_points
             : [scored.question.public.question.slice(0, 16)];
           const change = {
             action: 'add',
             date: localTomorrow(),
             node_id: unit.node_id,
-            activity: `复习：${scored.question.public.type_label ?? '错题'}（${scored.attempt.score}/5）`,
+            activity: `复习：${scored.question.public.type_label ?? '错题'}（${recorded.attempt.score}/5）`,
             target_minutes: 10,
           };
-          const proposal = await callTool(
-            'update_plan',
-            { change },
-            () => updatePlan({ db, unit, change }),
-          );
+          const proposal = await callProgram('propose_plan_change', { change });
           observations.planChange = proposal ? { ...proposal, change } : null;
 
-          const note = `用户在「${scored.question.public.question}」上得分 ${scored.attempt.score}/5（${scored.attempt.band}）；缺：${weak.join('、')}。`;
-          const remembered = await callTool(
-            'remember',
-            { scope: 'unit', note, weak_points: weak },
-            () => remember({ db, unit, conversation, note, weakPoints: weak }),
-          );
+          const note = `用户在「${scored.question.public.question}」上得分 ${recorded.attempt.score}/5（${recorded.attempt.band}）；缺：${weak.join('、')}。`;
+          const remembered = await callProgram('remember', { note, weak_points: weak });
           if (remembered) {
             ctx.memory.unit = { summary: note, weak_points: weak };
           }
         }
       }
+      }
     } else {
       if (activeQuestion) clearActiveQuestion(db, unitId);
       let session = getExistingQuizSession(db, unit.id);
       if (!session) {
-        session = await callTool(
+        session = await callProgram(
           'generate_quiz',
-          { node_id: unit.node_id, count: 5 },
-          () =>
-            createGroundedQuizSession(db, {
-              unit,
-              nodeId: unit.node_id,
-              profile: ctx.profile,
-            }),
+          { node_id: unit.node_id },
           {
             traceResult: (result) => ({
               session_id: result.id,
@@ -494,11 +538,7 @@ export async function runTurn(db, {
       }
     }
   } else if (phase === 'review') {
-    observations.memory = await callTool(
-      'recall',
-      { scope: 'unit' },
-      () => recall({ db, unit, conversation, scope: 'unit' }),
-    );
+    observations.memory = await callProgram('recall_memory', { scope: 'unit' });
   } else if (
     routed.needsKnowledge &&
     ['explain', 'check', 'chat'].includes(phase)
@@ -575,11 +615,10 @@ export async function runTurn(db, {
   if (['explain', 'chat'].includes(phase) && observations.materials?.length > 0) {
     const first = observations.materials[0];
     const note = `用户问了「${userText}」；材料命中《${first.material_title}》${first.chapter} · ${first.section}。`;
-    const remembered = await callTool(
-      'remember',
-      { scope: 'unit', note },
-      () => remember({ db, unit, conversation, note, weakPoints: ctx.profile.weak_points }),
-    );
+    const remembered = await callProgram('remember', {
+      note,
+      weak_points: ctx.profile.weak_points,
+    });
     if (remembered) {
       ctx.memory.unit = { summary: note, weak_points: ctx.profile.weak_points };
     }

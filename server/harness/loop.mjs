@@ -8,14 +8,11 @@ import {
   citationsForUsedIds,
   compactReadResult,
   compactSearchResult,
-  executeRead,
-  executeSearch,
+  executeTool,
   fallbackCitations,
   modelTools,
   toolCallKey,
   toolErrorMessage,
-  updateContextFromRead,
-  updateContextFromSearch,
   validateToolCall,
 } from './tools.mjs';
 
@@ -135,7 +132,7 @@ export async function runHarnessTurn({
   }
 
   const stepKind = harnessStepKind(phase, routed, userText);
-  const workcard = buildWorkcard({ unit, phase, routed, userText, stepKind, config });
+  const workcard = buildWorkcard({ unit, phase, routed, userText, stepKind, config, ctx });
   addEvent(db, { turnId, type: 'workcard', payload: workcard });
   trace.events.push({ type: 'workcard', step_kind: stepKind, tools: workcard.allowed_tools });
 
@@ -338,64 +335,56 @@ export async function runHarnessTurn({
         }
 
         const toolStart = performance.now();
+        const toolTimeout = validation.name === 'search_materials'
+          ? Math.max(200, Math.min(config.searchTimeoutMs, deadline - performance.now()))
+          : Math.max(200, Math.min(config.readTimeoutMs, deadline - performance.now()));
         try {
-          if (validation.name === 'search_materials') {
-            const raw = await withTimeout(
-              () => executeSearch({
+          const execution = await withTimeout(
+            () => executeTool({
+              name: validation.name,
+              args: validation.args,
+              context: Object.assign(toolContext, {
                 db,
-                query: validation.args.query,
-                topK: validation.args.top_k ?? config.searchTopK,
-                provider: embeddingProvider,
+                unit,
+                conversation,
+                ctx,
+                config,
+                embeddingProvider,
                 retrievalConfig,
                 reranker,
                 nodeId: workcard.scope.node_scope,
+                programInvocation: false,
               }),
-              Math.max(200, Math.min(config.searchTimeoutMs, deadline - performance.now())),
-              'TOOL_TIMEOUT',
-            );
-            updateContextFromSearch(toolContext, raw);
-            const compact = compactSearchResult(raw);
-            toolContext.previousCalls.set(key, compact);
+            }),
+            toolTimeout,
+            'TOOL_TIMEOUT',
+          );
+          if (!execution.ok) {
             const latency = Math.round(performance.now() - toolStart);
             recordToolStep({
               name: validation.name,
               args: validation.args,
-              status: 'ok',
+              status: 'error',
               latencyMs: latency,
-              result: compact,
+              result: execution,
+              errorCode: execution.code ?? 'TOOL_ERROR',
             });
-            appendToolResult(call, compact);
-          } else {
-            const section = executeRead(db, validation.args.section_id, {
-              maxChars: config.readMaxChars,
-            });
-            if (!section) {
-              const result = toolErrorMessage('SECTION_NOT_FOUND', 'section is not readable in the current index');
-              const latency = Math.round(performance.now() - toolStart);
-              recordToolStep({
-                name: validation.name,
-                args: validation.args,
-                status: 'error',
-                latencyMs: latency,
-                result,
-                errorCode: 'SECTION_NOT_FOUND',
-              });
-              appendToolResult(call, result);
-              continue;
-            }
-            updateContextFromRead(toolContext, section);
-            const compact = compactReadResult(section, { maxChars: config.readMaxChars });
-            toolContext.previousCalls.set(key, compact);
-            const latency = Math.round(performance.now() - toolStart);
-            recordToolStep({
-              name: validation.name,
-              args: validation.args,
-              status: 'ok',
-              latencyMs: latency,
-              result: compact,
-            });
-            appendToolResult(call, compact);
+            appendToolResult(call, execution);
+            continue;
           }
+          const compact = validation.name === 'search_materials'
+            ? compactSearchResult(execution.result)
+            : compactReadResult(execution.result, { maxChars: config.readMaxChars });
+          toolContext.previousCalls.set(key, compact);
+          const latency = Math.round(performance.now() - toolStart);
+          recordToolStep({
+            name: validation.name,
+            args: validation.args,
+            status: 'ok',
+            latencyMs: latency,
+            result: compact,
+          });
+          appendToolResult(call, compact);
         } catch (error) {
           const code = error?.code === 'TOOL_TIMEOUT' ? 'TOOL_TIMEOUT' : 'TOOL_ERROR';
           const result = toolErrorMessage(code, error instanceof Error ? error.message : String(error));

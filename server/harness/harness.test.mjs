@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createConversation,
+  createQuizSession,
   createTurn,
   createUnit,
   getUnitContext,
@@ -16,8 +17,9 @@ import { processNextIngestRun } from '../kb/ingest.mjs';
 import { createFakeEmbeddingProvider } from '../kb/embed.mjs';
 import { readSection } from '../kb/retrieval.mjs';
 import { getHarnessConfig } from './config.mjs';
+import { buildWorkcard } from './workcard.mjs';
 import { runHarnessTurn } from './loop.mjs';
-import { toolCallKey, updateContextFromSearch, validateToolCall } from './tools.mjs';
+import { executeTool, toolCallKey, updateContextFromSearch, validateToolCall } from './tools.mjs';
 
 const MATERIAL_MD = `# RAG 与知识库
 
@@ -81,6 +83,118 @@ function finalFromToolMessages(messages) {
     }),
   };
 }
+
+test('program-bound tools require program invocation and share the registry', async () => {
+  const { db, turnId, ctx } = await createHarnessFixture();
+  const denied = validateToolCall({
+    name: 'get_plan',
+    args: { range: 'today' },
+    context: { allowedTools: ['search_materials'] },
+  });
+  assert.equal(denied.code, 'TOOL_NOT_ALLOWED');
+
+  const context = {
+    programInvocation: true,
+    db,
+    unit: ctx.unit,
+    conversation: ctx.conversation,
+    ctx,
+  };
+  const plan = await executeTool({ name: 'get_plan', args: { range: 'today' }, context });
+  assert.equal(plan.ok, true);
+  assert.ok(Array.isArray(plan.result));
+
+  const remembered = await executeTool({
+    name: 'remember',
+    args: { note: 'registry smoke', weak_points: ['RAG'] },
+    context,
+  });
+  assert.equal(remembered.ok, true);
+  assert.ok(remembered.result.memory_id);
+
+  const proposed = await executeTool({
+    name: 'propose_plan_change',
+    args: { change: { action: 'add', activity: '复习 RAG', target_minutes: 10 } },
+    context,
+  });
+  assert.equal(proposed.ok, true);
+  assert.equal(proposed.result.status, 'pending_confirmation');
+
+  const session = createQuizSession(db, {
+    unitId: ctx.unit.id,
+    nodeId: 'context-and-rag',
+    questions: [
+      {
+        id: 'qq_registry',
+        ordinal: 0,
+        type: 'concept',
+        public: { id: 'qq_registry', question: '什么是 RAG？' },
+        internal: { answer_key: ['检索增强生成'] },
+        sourceChunkIds: ['chk_missing'],
+      },
+    ],
+  });
+  const recorded = await executeTool({
+    name: 'record_quiz_attempt',
+    args: {
+      question_id: 'qq_registry',
+      user_answer: '跳过',
+      score: 0,
+      band: 'skipped',
+      missing_points: [],
+      feedback: '先跳过',
+    },
+    context,
+  });
+  assert.equal(recorded.ok, true);
+  assert.equal(recorded.result.attempt.band, 'skipped');
+  const duplicate = await executeTool({
+    name: 'record_quiz_attempt',
+    args: {
+      question_id: 'qq_registry',
+      user_answer: '跳过',
+      score: 0,
+      band: 'skipped',
+      missing_points: [],
+      feedback: '先跳过',
+    },
+    context,
+  });
+  assert.equal(duplicate.ok, true);
+  assert.equal(duplicate.result.already_scored, true);
+  assert.ok(session.id);
+  db.close();
+});
+
+test('workcard injects plan, memory and quiz progress as read-only context', () => {
+  const card = buildWorkcard({
+    unit: {
+      id: 'u_1',
+      node_id: 'context-and-rag',
+      teaching_mode: 'explain',
+      target_minutes: 20,
+      score_summary_json: JSON.stringify({ last_score: 4 }),
+    },
+    phase: 'explain',
+    routed: { phase: 'explain', needsKnowledge: true, reason: 'test' },
+    userText: '什么是 RAG？',
+    stepKind: 'teach',
+    config: getHarnessConfig({ HARNESS_MODE: 'on', MIMO_API_KEY: 'test' }),
+    ctx: {
+      plan: [{ date: '2026-12-11', activity: '复习 RAG', target_minutes: 20, status: 'planned' }],
+      memory: {
+        unit: { summary: '上次卡在 chunk', weak_points: ['chunk 切分'] },
+        conversation: { summary: '会话摘要', weak_points: [] },
+        profile: { summary: '学习档案', weak_points: [] },
+      },
+    },
+  });
+  assert.equal(card.context_snapshot.plan.length, 1);
+  assert.match(card.context_snapshot.memory.unit, /chunk/);
+  assert.deepEqual(card.context_snapshot.memory.weak_points, ['chunk 切分']);
+  assert.equal(card.context_snapshot.quiz.score_summary.last_score, 4);
+  assert.deepEqual(card.allowed_tools, ['search_materials', 'read_section']);
+});
 
 test('a later zero search does not erase an earlier full result', () => {
   const context = {

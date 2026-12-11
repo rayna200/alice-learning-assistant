@@ -13,8 +13,8 @@ Design: `docs/design/agent-harness-v1.md` + `agent-harness-v1-tool-specs.md`
 | 文件 | 作用 |
 |---|---|
 | `server/harness/config.mjs` | `HARNESS_MODE`、预算、超时、step kind 分类 |
-| `server/harness/workcard.mjs` | 每回合 Workcard（unit/step/scope/tools/budget/stop rules） |
-| `server/harness/tools.mjs` | tool registry、JSON Schema、参数校验、compact result、引用重建 |
+| `server/harness/workcard.mjs` | 每回合 Workcard（unit/step/context_snapshot/scope/tools/budget/stop rules） |
+| `server/harness/tools.mjs` | 统一 registry：2 个 model_visible + 8 个程序绑定；schema 校验、compact result、引用重建、`executeTool` |
 | `server/harness/llm.mjs` | 官方 `openai` SDK，MiMo OpenAI-compatible tool calling，thinking 关闭 |
 | `server/harness/loop.mjs` | bounded loop、工具执行、超时/失败/重复、finalization、JSON 校验 |
 | `server/harness/harness.test.mjs` | read_section、参数校验、成功 loop、预算、超时失败 |
@@ -31,6 +31,9 @@ Design: `docs/design/agent-harness-v1.md` + `agent-harness-v1-tool-specs.md`
 - `HARNESS_MODE=dry_run`：生成 Workcard 并写 `turn_events`，不调用 harness，返回 legacy。
 - `HARNESS_MODE=on`：`explain/check/chat` 走 harness；quiz/interview/review/plan/command 保持原流程。
 - 模型可见工具只有 `search_materials`、`read_section`。
+- 统一 registry 已登记 8 个程序绑定工具（`model_visible:false`）：`generate_quiz`、`score_quiz_answer`、`record_quiz_attempt`、`advance_question`、`recall_memory`、`remember`、`get_plan`、`propose_plan_change`；agent 不能调用，程序通过同一个 `executeTool` 调用。
+- 评分/记录已拆开：`score_quiz_answer` 只打分，`record_quiz_attempt` 写不可变 attempt；评分失败不记录、不推进。
+- Workcard 增加 `context_snapshot`：计划、记忆（含薄弱点）、quiz 分数摘要以只读形式注入；agent 可以据此措辞，但不能修改。
 - 工具参数由程序校验：非法参数、未注册工具、非本回合 hit 的 section 都返回错误给模型，不执行。
 - 重复 query 不执行，返回上次结果 + `DUPLICATE_QUERY`，并消耗一次工具预算。
 - 搜索 8s、读节 3s、回合 25s；模型调用 timeout 会按剩余 deadline 收紧。
@@ -44,7 +47,7 @@ Design: `docs/design/agent-harness-v1.md` + `agent-harness-v1-tool-specs.md`
 
 ## 3. 验证
 
-- `npm test`：**27/27 通过**（新增 5 个 harness 测试）。
+- `npm test`：**30/30 通过**（新增 8 个 harness 测试）。
 - `npm run build`：通过。
 - `agent-http-smoke`：通过。
 - 实机 MiMo：
@@ -77,5 +80,5 @@ HARNESS_READ_MAX_CHARS=4000
 - `search_web` 禁用；无联网。
 - ASR 只写 env，未接代码；语音层未接 harness。
 - 流式 harness 未做；harness 回合非流式。
-- `generate_quiz`/`score`/`record`/`advance` 仍是 legacy 程序函数，尚未拆成独立 tool 模块；本版 harness 只接教学/检查/chat。
+- `generate_quiz`/`score`/`record`/`advance` 已进入统一 registry，但仍由程序在固定流程调用，模型不可见。
 - 检索 holdout/评测未在 harness 层重跑；下一步按 B 的验收矩阵补 5 题/重复提交/断点恢复/页面行为。

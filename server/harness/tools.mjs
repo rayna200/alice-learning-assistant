@@ -1,4 +1,11 @@
 import { buildCitations, readSection, searchKnowledge } from '../kb/retrieval.mjs';
+import {
+  advanceQuizSession,
+  createGroundedQuizSession,
+  recordQuizAttempt,
+  scoreQuizAnswer,
+} from '../quiz.mjs';
+import { getPlan, recall, remember, updatePlan } from '../tools.mjs';
 
 const SEARCH_SCHEMA = {
   type: 'function',
@@ -35,14 +42,221 @@ const READ_SCHEMA = {
   },
 };
 
+function argError(message) {
+  return { ok: false, code: 'INVALID_ARGS', message };
+}
+
+function optionalString(value, name) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string') return argError(`${name} must be a string`);
+  return null;
+}
+
+function validateGenerateQuiz(args) {
+  const nodeError = optionalString(args.node_id, 'node_id');
+  if (nodeError) return nodeError;
+  const materialError = optionalString(args.material_id, 'material_id');
+  if (materialError) return materialError;
+  return { ok: true, args: { node_id: args.node_id ?? null, material_id: args.material_id ?? null } };
+}
+
+function validateScoreQuizAnswer(args) {
+  if (typeof args.question_id !== 'string' || args.question_id.trim().length === 0) {
+    return argError('question_id must be a non-empty string');
+  }
+  if (typeof args.answer !== 'string') return argError('answer must be a string');
+  return { ok: true, args: { question_id: args.question_id.trim(), answer: args.answer } };
+}
+
+function validateRecordQuizAttempt(args) {
+  if (typeof args.question_id !== 'string' || args.question_id.trim().length === 0) {
+    return argError('question_id must be a non-empty string');
+  }
+  if (typeof args.user_answer !== 'string') return argError('user_answer must be a string');
+  if (typeof args.score !== 'number' || args.score < 0 || args.score > 5) {
+    return argError('score must be a number from 0 to 5');
+  }
+  if (!['full', 'half', 'off_topic', 'skipped'].includes(args.band)) {
+    return argError('band must be full/half/off_topic/skipped');
+  }
+  if (args.missing_points !== undefined && !Array.isArray(args.missing_points)) {
+    return argError('missing_points must be an array');
+  }
+  if (typeof args.feedback !== 'string') return argError('feedback must be a string');
+  return {
+    ok: true,
+    args: {
+      question_id: args.question_id.trim(),
+      user_answer: args.user_answer,
+      score: args.score,
+      band: args.band,
+      missing_points: args.missing_points ?? [],
+      feedback: args.feedback,
+      model: args.model ?? null,
+      latency_ms: args.latency_ms ?? null,
+    },
+  };
+}
+
+function validateAdvanceQuestion(args) {
+  if (typeof args.session_id !== 'string' || args.session_id.trim().length === 0) {
+    return argError('session_id must be a non-empty string');
+  }
+  if (!Number.isInteger(args.next_index) || args.next_index < 0) {
+    return argError('next_index must be a non-negative integer');
+  }
+  return { ok: true, args: { session_id: args.session_id.trim(), next_index: args.next_index } };
+}
+
+function validateRecallMemory(args) {
+  const scope = args.scope ?? 'unit';
+  if (!['unit', 'conversation', 'profile'].includes(scope)) {
+    return argError('scope must be unit/conversation/profile');
+  }
+  return { ok: true, args: { scope } };
+}
+
+function validateRemember(args) {
+  if (typeof args.note !== 'string' || args.note.trim().length === 0) {
+    return argError('note must be a non-empty string');
+  }
+  if (args.note.length > 1000) return argError('note is too long (max 1000 chars)');
+  if (args.weak_points !== undefined && !Array.isArray(args.weak_points)) {
+    return argError('weak_points must be an array');
+  }
+  return {
+    ok: true,
+    args: { note: args.note.trim(), weak_points: args.weak_points ?? [] },
+  };
+}
+
+function validateGetPlan(args) {
+  const range = args.range ?? 'today';
+  if (!['today', 'week'].includes(range)) return argError('range must be today/week');
+  return { ok: true, args: { range } };
+}
+
+function validateProposePlanChange(args) {
+  if (!args.change || typeof args.change !== 'object' || Array.isArray(args.change)) {
+    return argError('change must be an object');
+  }
+  return { ok: true, args: { change: args.change } };
+}
+
+const PROGRAM_TOOLS = [
+  {
+    name: 'generate_quiz',
+    domain: 'assessment',
+    timeoutMs: 60000,
+    validate: validateGenerateQuiz,
+    handler: ({ args, context }) =>
+      createGroundedQuizSession(context.db, {
+        unit: context.unit,
+        nodeId: args.node_id ?? context.unit.node_id,
+        profile: context.ctx?.profile ?? {},
+        materialId: args.material_id,
+      }),
+  },
+  {
+    name: 'score_quiz_answer',
+    domain: 'assessment',
+    timeoutMs: 8000,
+    validate: validateScoreQuizAnswer,
+    handler: ({ args, context }) =>
+      scoreQuizAnswer(context.db, { questionId: args.question_id, answer: args.answer }),
+  },
+  {
+    name: 'record_quiz_attempt',
+    domain: 'progress',
+    timeoutMs: 1000,
+    validate: validateRecordQuizAttempt,
+    handler: ({ args, context }) =>
+      recordQuizAttempt(context.db, {
+        questionId: args.question_id,
+        userAnswer: args.user_answer,
+        draft: {
+          score: args.score,
+          band: args.band,
+          missingPoints: args.missing_points,
+          feedback: args.feedback,
+          model: args.model,
+          latencyMs: args.latency_ms,
+        },
+      }),
+  },
+  {
+    name: 'advance_question',
+    domain: 'progress',
+    timeoutMs: 1000,
+    validate: validateAdvanceQuestion,
+    handler: ({ args, context }) =>
+      advanceQuizSession(context.db, args.session_id, args.next_index),
+  },
+  {
+    name: 'recall_memory',
+    domain: 'memory',
+    timeoutMs: 1000,
+    validate: validateRecallMemory,
+    handler: ({ args, context }) =>
+      recall({
+        db: context.db,
+        unit: context.unit,
+        conversation: context.conversation,
+        scope: args.scope,
+      }),
+  },
+  {
+    name: 'remember',
+    domain: 'memory',
+    timeoutMs: 1000,
+    validate: validateRemember,
+    handler: ({ args, context }) =>
+      remember({
+        db: context.db,
+        unit: context.unit,
+        conversation: context.conversation,
+        note: args.note,
+        weakPoints: args.weak_points,
+      }),
+  },
+  {
+    name: 'get_plan',
+    domain: 'plan',
+    timeoutMs: 1000,
+    validate: validateGetPlan,
+    handler: ({ args, context }) => getPlan({ db: context.db, range: args.range }),
+  },
+  {
+    name: 'propose_plan_change',
+    domain: 'plan',
+    timeoutMs: 1000,
+    validate: validateProposePlanChange,
+    handler: ({ args, context }) =>
+      updatePlan({ db: context.db, unit: context.unit, change: args.change }),
+  },
+];
+
 const REGISTRY = new Map([
   ['search_materials', { schema: SEARCH_SCHEMA, domain: 'retrieval', modelVisible: true }],
   ['read_section', { schema: READ_SCHEMA, domain: 'retrieval', modelVisible: true }],
+  ...PROGRAM_TOOLS.map((tool) => [
+    tool.name,
+    {
+      domain: tool.domain,
+      modelVisible: false,
+      timeoutMs: tool.timeoutMs,
+      validate: tool.validate,
+      handler: tool.handler,
+    },
+  ]),
 ]);
 
 export function modelTools(allowedTools = []) {
   return allowedTools
-    .map((name) => REGISTRY.get(name)?.schema)
+    .map((name) => {
+      const entry = REGISTRY.get(name);
+      return entry?.modelVisible ? entry.schema : null;
+    })
     .filter(Boolean);
 }
 
@@ -55,14 +269,20 @@ export function toolCallKey(name, args) {
 
 export function validateToolCall({ name, args, context }) {
   const entry = REGISTRY.get(name);
-  if (!entry || !entry.modelVisible) {
+  if (!entry) {
     return { ok: false, code: 'TOOL_NOT_ALLOWED', message: `tool not allowed: ${name}` };
-  }
-  if (!context.allowedTools.includes(name)) {
-    return { ok: false, code: 'TOOL_NOT_ALLOWED', message: `tool not available in this step: ${name}` };
   }
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     return { ok: false, code: 'INVALID_ARGS', message: 'arguments must be a JSON object' };
+  }
+  if (!entry.modelVisible) {
+    if (!context.programInvocation) {
+      return { ok: false, code: 'TOOL_NOT_ALLOWED', message: `tool is program-bound: ${name}` };
+    }
+    return entry.validate(args);
+  }
+  if (!context.allowedTools.includes(name)) {
+    return { ok: false, code: 'TOOL_NOT_ALLOWED', message: `tool not available in this step: ${name}` };
   }
 
   if (name === 'search_materials') {
@@ -237,6 +457,42 @@ export async function executeSearch({
 
 export function executeRead(db, sectionId, { maxChars = 4000 } = {}) {
   return readSection(db, sectionId, { maxChars });
+}
+
+export async function executeTool({ name, args, context }) {
+  const entry = REGISTRY.get(name);
+  if (!entry) {
+    return toolErrorMessage('TOOL_NOT_ALLOWED', `tool not allowed: ${name}`);
+  }
+  const validation = validateToolCall({ name, args, context });
+  if (!validation.ok) return validation;
+
+  if (name === 'search_materials') {
+    const raw = await executeSearch({
+      db: context.db,
+      query: validation.args.query,
+      topK: validation.args.top_k ?? context.config?.searchTopK ?? 6,
+      provider: context.embeddingProvider,
+      retrievalConfig: context.retrievalConfig,
+      reranker: context.reranker,
+      nodeId: context.nodeId,
+    });
+    updateContextFromSearch(context, raw);
+    return { ok: true, result: raw };
+  }
+
+  if (name === 'read_section') {
+    const section = executeRead(context.db, validation.args.section_id, {
+      maxChars: context.config?.readMaxChars ?? 4000,
+    });
+    if (!section) {
+      return toolErrorMessage('SECTION_NOT_FOUND', 'section is not readable in the current index');
+    }
+    updateContextFromRead(context, section);
+    return { ok: true, result: section };
+  }
+
+  return { ok: true, result: await entry.handler({ args: validation.args, context }) };
 }
 
 export function citationsForUsedIds(context, usedIds) {

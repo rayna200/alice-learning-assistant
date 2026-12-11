@@ -276,7 +276,7 @@ export function advanceQuizSession(db, sessionId, nextIndex) {
   return updateQuizSession(db, sessionId, { current_index: nextIndex, status });
 }
 
-export async function scoreQuizQuestion(db, { questionId, answer }) {
+export async function scoreQuizAnswer(db, { questionId, answer }) {
   const question = getQuizQuestion(db, questionId);
   if (!question) throw new Error('QUESTION_NOT_FOUND');
   const existing = getQuizAttempt(db, questionId);
@@ -284,17 +284,18 @@ export async function scoreQuizQuestion(db, { questionId, answer }) {
   const sourceChunks = getChunksByIds(db, question.source_chunk_ids);
   const trimmed = String(answer ?? '').trim();
   if (!trimmed || /^(跳过|skip|skip this)$/i.test(trimmed)) {
-    const attempt = insertQuizAttempt(db, {
-      questionId,
-      userAnswer: trimmed,
-      score: 0,
-      band: 'skipped',
-      missingPoints: question.internal.answer_key ?? [],
-      feedback: '这题先跳过；下面会继续下一题。',
-      model: 'rule:skipped',
-      latencyMs: 0,
-    });
-    return { attempt, question, source_chunks: sourceChunks };
+    return {
+      question,
+      source_chunks: sourceChunks,
+      draft: {
+        score: 0,
+        band: 'skipped',
+        missingPoints: question.internal.answer_key ?? [],
+        feedback: '这题先跳过；下面会继续下一题。',
+        model: 'rule:skipped',
+        latencyMs: 0,
+      },
+    };
   }
   const scored = await scoreWithDeepSeek({
     question: question.public.question,
@@ -303,17 +304,53 @@ export async function scoreQuizQuestion(db, { questionId, answer }) {
     answerKey: question.internal.answer_key,
     rubric: question.internal.rubric,
   });
+  return {
+    question,
+    source_chunks: sourceChunks,
+    draft: {
+      score: scored.score,
+      band: scored.band,
+      missingPoints: scored.missing_points,
+      feedback: scored.feedback,
+      model: scored.model,
+      latencyMs: scored.latency_ms,
+    },
+    usage: scored.usage,
+  };
+}
+
+export function recordQuizAttempt(db, { questionId, userAnswer, draft }) {
+  const question = getQuizQuestion(db, questionId);
+  if (!question) throw new Error('QUESTION_NOT_FOUND');
+  const existing = getQuizAttempt(db, questionId);
+  if (existing) return { attempt: existing, question, already_scored: true };
+  const missingPoints =
+    Array.isArray(draft.missingPoints) && draft.missingPoints.length > 0
+      ? draft.missingPoints
+      : draft.band === 'skipped'
+        ? question.internal.answer_key ?? []
+        : [];
   const attempt = insertQuizAttempt(db, {
     questionId,
-    userAnswer: trimmed,
-    score: scored.score,
-    band: scored.band,
-    missingPoints: scored.missing_points,
-    feedback: scored.feedback,
-    model: scored.model,
-    latencyMs: scored.latency_ms,
+    userAnswer,
+    score: draft.score,
+    band: draft.band,
+    missingPoints,
+    feedback: draft.feedback,
+    model: draft.model ?? null,
+    latencyMs: draft.latencyMs ?? null,
   });
-  return { attempt, question, source_chunks: sourceChunks, usage: scored.usage };
+  return { attempt, question, already_scored: false };
+}
+
+export async function scoreQuizQuestion(db, { questionId, answer }) {
+  const scored = await scoreQuizAnswer(db, { questionId, answer });
+  const recorded = recordQuizAttempt(db, {
+    questionId,
+    userAnswer: String(answer ?? '').trim(),
+    draft: scored.draft,
+  });
+  return { ...scored, attempt: recorded.attempt };
 }
 
 export function skipQuizQuestion(db, { questionId }) {
