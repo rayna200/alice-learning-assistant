@@ -1213,12 +1213,13 @@ export async function runTurn(db, {
   if (['explain', 'chat'].includes(phase) && observations.materials?.length > 0) {
     const first = observations.materials[0];
     const note = `用户问了「${userText}」；材料命中《${first.material_title}》${first.chapter} · ${first.section}。`;
+    const unitWeakPoints = ctx.memory.unit?.weak_points ?? [];
     const remembered = await callProgram('remember', {
       note,
-      weak_points: ctx.profile.weak_points,
+      weak_points: unitWeakPoints,
     });
     if (remembered) {
-      ctx.memory.unit = { summary: note, weak_points: ctx.profile.weak_points };
+      ctx.memory.unit = { summary: note, weak_points: unitWeakPoints };
     }
   }
 

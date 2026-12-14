@@ -285,19 +285,12 @@ export function freshDb(path = DEFAULT_DB) {
 }
 
 function seedProfile(db) {
-  const history = '用户正在从产品/方案视角学习 AI 与 Agent；上次卡在 attention 的 Q/K/V 分工。';
-  const weakPoints = ['Q/K/V 的分工'];
   const exists = db.prepare('SELECT id FROM learner_profile WHERE id = 1').get();
   if (!exists) {
     db.prepare(
       `INSERT INTO learner_profile (id, preferences_json, weak_points_json, history_summary, updated_at)
-       VALUES (1, ?, ?, ?, ?)`,
-    ).run(
-      JSON.stringify(DEFAULT_PREFERENCES),
-      JSON.stringify(weakPoints),
-      history,
-      now(),
-    );
+       VALUES (1, ?, '[]', '', ?)`,
+    ).run(JSON.stringify(DEFAULT_PREFERENCES), now());
   }
   const memory = db
     .prepare('SELECT id FROM memory_summaries WHERE scope = ? AND scope_id = ?')
@@ -305,8 +298,8 @@ function seedProfile(db) {
   if (!memory) {
     db.prepare(
       `INSERT INTO memory_summaries (id, scope, scope_id, summary, weak_points_json, updated_at)
-       VALUES (?, 'profile', '1', ?, ?, ?)`,
-    ).run(`mem_profile_1`, history, JSON.stringify(weakPoints), now());
+       VALUES (?, 'profile', '1', '', '[]', ?)`,
+    ).run(`mem_profile_1`, now());
   }
 }
 
