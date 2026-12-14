@@ -74,8 +74,8 @@ export function remember({ db, unit, conversation, note, weakPoints = [] }) {
   return { memory_id: id, scope: 'unit', summary: note };
 }
 
-export function getPlan({ db, range = 'today' }) {
-  return getPlanItems(db, { range });
+export function getPlan({ db, range = 'today', goalId } = {}) {
+  return getPlanItems(db, goalId === undefined ? { range } : { range, goalId });
 }
 
 export function updatePlan({ db, unit, change }) {

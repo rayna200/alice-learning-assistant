@@ -29,11 +29,25 @@ CREATE TABLE IF NOT EXISTS learner_profile (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS learning_goals (
+  id TEXT PRIMARY KEY,
+  text TEXT NOT NULL,
+  daily_minutes INTEGER NOT NULL DEFAULT 20,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+  created_at TEXT NOT NULL,
+  archived_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_learning_goals_one_active
+  ON learning_goals(status) WHERE status = 'active';
+
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
   current_topic TEXT,
   status TEXT NOT NULL DEFAULT 'active',
+  goal_snapshot_json TEXT NOT NULL DEFAULT '{}',
+  plan_state_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -47,6 +61,7 @@ CREATE TABLE IF NOT EXISTS learning_units (
   status TEXT NOT NULL DEFAULT 'active',
   score_summary_json TEXT NOT NULL DEFAULT '{}',
   active_question_json TEXT,
+  pending_quiz_topics_json TEXT,
   started_at TEXT NOT NULL,
   ended_at TEXT
 );
@@ -116,6 +131,7 @@ CREATE TABLE IF NOT EXISTS study_plan_items (
   status TEXT NOT NULL DEFAULT 'planned',
   source TEXT NOT NULL DEFAULT 'user',
   confirmed INTEGER NOT NULL DEFAULT 1,
+  goal_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -146,6 +162,8 @@ CREATE TABLE IF NOT EXISTS quiz_sessions (
   question_count INTEGER NOT NULL DEFAULT 0,
   current_index INTEGER NOT NULL DEFAULT 0,
   model TEXT,
+  kind TEXT NOT NULL DEFAULT 'deep',
+  goal_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -219,6 +237,39 @@ export function openDb(path = DEFAULT_DB) {
   if (!unitColumns.some((column) => column.name === 'active_question_json')) {
     db.exec('ALTER TABLE learning_units ADD COLUMN active_question_json TEXT');
   }
+  if (!unitColumns.some((column) => column.name === 'pending_quiz_topics_json')) {
+    db.exec('ALTER TABLE learning_units ADD COLUMN pending_quiz_topics_json TEXT');
+  }
+  const conversationColumns = db.prepare('PRAGMA table_info(conversations)').all();
+  if (!conversationColumns.some((column) => column.name === 'goal_snapshot_json')) {
+    db.exec('ALTER TABLE conversations ADD COLUMN goal_snapshot_json TEXT');
+  }
+  if (!conversationColumns.some((column) => column.name === 'plan_state_json')) {
+    db.exec('ALTER TABLE conversations ADD COLUMN plan_state_json TEXT');
+  }
+  const legacySnapshot = JSON.stringify({
+    goal_id: null,
+    text: null,
+    daily_minutes: 20,
+    captured_at: now(),
+  });
+  db.prepare(
+    `UPDATE conversations SET goal_snapshot_json = ?
+     WHERE goal_snapshot_json IS NULL OR goal_snapshot_json = ''`,
+  ).run(legacySnapshot);
+  const planColumns = db.prepare('PRAGMA table_info(study_plan_items)').all();
+  if (!planColumns.some((column) => column.name === 'goal_id')) {
+    db.exec('ALTER TABLE study_plan_items ADD COLUMN goal_id TEXT');
+  }
+  const quizSessionColumns = db.prepare('PRAGMA table_info(quiz_sessions)').all();
+  if (!quizSessionColumns.some((column) => column.name === 'goal_id')) {
+    db.exec('ALTER TABLE quiz_sessions ADD COLUMN goal_id TEXT');
+  }
+  if (!quizSessionColumns.some((column) => column.name === 'kind')) {
+    db.exec("ALTER TABLE quiz_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'deep'");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_study_plan_goal ON study_plan_items(goal_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_quiz_sessions_goal ON quiz_sessions(goal_id)');
   db.prepare(
     `UPDATE learning_units SET teaching_mode = 'explain'
      WHERE teaching_mode NOT IN ('explain', 'quiz', 'interview', 'review')`,
@@ -280,13 +331,162 @@ function seedPlan(db) {
   }
 }
 
+function parseGoalSnapshot(value) {
+  const raw = typeof value === 'string' ? safeJson(value, {}) : value && typeof value === 'object' ? value : {};
+  return {
+    goal_id: typeof raw.goal_id === 'string' ? raw.goal_id : null,
+    text: typeof raw.text === 'string' ? raw.text : null,
+    daily_minutes: Number.isInteger(raw.daily_minutes) ? raw.daily_minutes : 20,
+    captured_at: typeof raw.captured_at === 'string' ? raw.captured_at : null,
+  };
+}
+
+function buildGoalSnapshot(goal) {
+  return {
+    goal_id: goal?.id ?? null,
+    text: goal?.text ?? null,
+    daily_minutes: goal?.daily_minutes ?? 20,
+    captured_at: now(),
+  };
+}
+
+export function getActiveGoal(db) {
+  return (
+    db
+      .prepare(
+        `SELECT * FROM learning_goals WHERE status = 'active'
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get() ?? null
+  );
+}
+
+export function listLearningGoals(db) {
+  return db
+    .prepare('SELECT * FROM learning_goals ORDER BY created_at DESC, rowid DESC')
+    .all();
+}
+
+export function switchGoal(db, { text, dailyMinutes = 20, conversationId = null } = {}) {
+  const cleaned = String(text ?? '').trim();
+  if (!cleaned) {
+    const error = new Error('GOAL_TEXT_REQUIRED');
+    error.code = 'GOAL_TEXT_REQUIRED';
+    throw error;
+  }
+  if (!Number.isInteger(dailyMinutes) || dailyMinutes < 5 || dailyMinutes > 120) {
+    const error = new Error('INVALID_DAILY_MINUTES');
+    error.code = 'INVALID_DAILY_MINUTES';
+    throw error;
+  }
+  const ts = now();
+  const id = `goal_${randomUUID()}`;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (conversationId) {
+      const conversation = db.prepare('SELECT id FROM conversations WHERE id = ?').get(conversationId);
+      if (!conversation) {
+        const error = new Error('CONVERSATION_NOT_FOUND');
+        error.code = 'CONVERSATION_NOT_FOUND';
+        throw error;
+      }
+    }
+    const current =
+      db
+        .prepare(
+          `SELECT * FROM learning_goals WHERE status = 'active'
+           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get() ?? null;
+    if (current) {
+      db.prepare("UPDATE learning_goals SET status = 'archived', archived_at = ? WHERE id = ?").run(
+        ts,
+        current.id,
+      );
+    }
+    db.prepare(
+      `INSERT INTO learning_goals (id, text, daily_minutes, status, created_at, archived_at)
+       VALUES (?, ?, ?, 'active', ?, NULL)`,
+    ).run(id, cleaned, dailyMinutes, ts);
+    const goal = db.prepare('SELECT * FROM learning_goals WHERE id = ?').get(id);
+    const archived = current
+      ? db.prepare('SELECT * FROM learning_goals WHERE id = ?').get(current.id)
+      : null;
+    let snapshot = null;
+    if (conversationId) {
+      snapshot = {
+        goal_id: goal.id,
+        text: goal.text,
+        daily_minutes: goal.daily_minutes,
+        captured_at: ts,
+      };
+      db.prepare(
+        "UPDATE conversations SET goal_snapshot_json = ?, plan_state_json = '{}', updated_at = ? WHERE id = ?",
+      ).run(JSON.stringify(snapshot), ts, conversationId);
+      db.prepare(
+        `UPDATE learning_units
+         SET active_question_json = NULL, pending_quiz_topics_json = NULL
+         WHERE conversation_id = ?`,
+      ).run(conversationId);
+    }
+    db.exec('COMMIT');
+    return { goal, archived, snapshot };
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function getConversationGoal(db, conversationId) {
+  const row = db.prepare('SELECT goal_snapshot_json FROM conversations WHERE id = ?').get(conversationId);
+  return row ? parseGoalSnapshot(row.goal_snapshot_json) : null;
+}
+
+export function getPlanState(db, conversationId) {
+  const row = db.prepare('SELECT plan_state_json FROM conversations WHERE id = ?').get(conversationId);
+  const parsed = row ? safeJson(row.plan_state_json, {}) : {};
+  return {
+    proposal: parsed.proposal ?? null,
+    pending_rejection: parsed.pending_rejection ?? null,
+    pending_alternatives: parsed.pending_alternatives ?? null,
+  };
+}
+
+export function setPlanState(db, conversationId, state = {}) {
+  const normalized = {
+    proposal: state.proposal ?? null,
+    pending_rejection: state.pending_rejection ?? null,
+    pending_alternatives: state.pending_alternatives ?? null,
+  };
+  db.prepare('UPDATE conversations SET plan_state_json = ?, updated_at = ? WHERE id = ?').run(
+    JSON.stringify(normalized),
+    now(),
+    conversationId,
+  );
+  return normalized;
+}
+
+function goalSnapshotForUnit(db, unitId) {
+  const row = db
+    .prepare(
+      `SELECT c.goal_snapshot_json
+       FROM learning_units u
+       JOIN conversations c ON c.id = u.conversation_id
+       WHERE u.id = ?`,
+    )
+    .get(unitId);
+  return row ? parseGoalSnapshot(row.goal_snapshot_json) : parseGoalSnapshot({});
+}
+
 export function createConversation(db, { title, topic = null }) {
   const id = `c_${randomUUID()}`;
   const ts = now();
+  const snapshot = buildGoalSnapshot(getActiveGoal(db));
   db.prepare(
-    `INSERT INTO conversations (id, title, current_topic, status, created_at, updated_at)
-     VALUES (?, ?, ?, 'active', ?, ?)`,
-  ).run(id, title, topic, ts, ts);
+    `INSERT INTO conversations
+     (id, title, current_topic, status, goal_snapshot_json, created_at, updated_at)
+     VALUES (?, ?, ?, 'active', ?, ?, ?)`,
+  ).run(id, title, topic, JSON.stringify(snapshot), ts, ts);
   return id;
 }
 
@@ -303,9 +503,30 @@ export function createUnit(db, { conversationId, nodeId, teachingMode = 'explain
 export function updateUnitMode(db, unitId, mode) {
   const normalized = normalizeMode(mode);
   db.prepare(
-    'UPDATE learning_units SET teaching_mode = ?, active_question_json = NULL WHERE id = ?',
+    'UPDATE learning_units SET teaching_mode = ?, active_question_json = NULL, pending_quiz_topics_json = NULL WHERE id = ?',
   ).run(normalized, unitId);
   return normalized;
+}
+
+export function getPendingQuizTopics(db, unitId) {
+  const row = db
+    .prepare('SELECT pending_quiz_topics_json FROM learning_units WHERE id = ?')
+    .get(unitId);
+  const parsed = row ? safeJson(row.pending_quiz_topics_json, null) : null;
+  if (!parsed || !Array.isArray(parsed.topics) || parsed.topics.length === 0) return null;
+  return parsed;
+}
+
+export function setPendingQuizTopics(db, unitId, state) {
+  db.prepare('UPDATE learning_units SET pending_quiz_topics_json = ? WHERE id = ?').run(
+    state ? JSON.stringify(state) : null,
+    unitId,
+  );
+  return state ?? null;
+}
+
+export function clearPendingQuizTopics(db, unitId) {
+  db.prepare('UPDATE learning_units SET pending_quiz_topics_json = NULL WHERE id = ?').run(unitId);
 }
 
 export function getActiveQuestion(db, unitId) {
@@ -394,6 +615,7 @@ export function getUnitContext(db, unitId) {
   const unit = getUnit(db, unitId);
   if (!unit) throw new Error(`unit not found: ${unitId}`);
   const conversation = getConversation(db, unit.conversation_id);
+  const goal = parseGoalSnapshot(conversation.goal_snapshot_json);
   const profile = db.prepare('SELECT * FROM learner_profile WHERE id = 1').get();
   const unitMemory = getMemory(db, 'unit', unitId);
   const conversationMemory = getMemory(db, 'conversation', unit.conversation_id);
@@ -407,10 +629,11 @@ export function getUnitContext(db, unitId) {
     )
     .all(unitId)
     .reverse();
-  const plan = getPlanItems(db, { range: 'all' }).slice(0, 8);
+  const plan = getPlanItems(db, { range: 'all', goalId: goal.goal_id }).slice(0, 8);
   return {
     unit,
     conversation,
+    goal,
     profile: {
       ...profile,
       preferences: safeJson(profile?.preferences_json, {}),
@@ -466,21 +689,33 @@ export function upsertMemory(db, { scope, scopeId, summary, weakPoints = [] }) {
   return id;
 }
 
-export function getPlanItems(db, { range = 'today' } = {}) {
+export function getPlanItems(db, { range = 'today', goalId } = {}) {
   const d = today();
-  let rows;
+  const clauses = [];
+  const values = [];
   if (range === 'all') {
-    rows = db.prepare('SELECT * FROM study_plan_items ORDER BY date ASC, created_at ASC').all();
+    // no date filter
   } else if (range === 'week') {
     const weekStart = weekStartFor(d);
-    rows = db
-      .prepare('SELECT * FROM study_plan_items WHERE date >= ? AND date < ? ORDER BY date ASC, created_at ASC')
-      .all(weekStart, addDays(weekStart, 7));
+    clauses.push('date >= ?', 'date < ?');
+    values.push(weekStart, addDays(weekStart, 7));
   } else {
-    rows = db
-      .prepare('SELECT * FROM study_plan_items WHERE date = ? ORDER BY created_at ASC')
-      .all(d);
+    clauses.push('date = ?');
+    values.push(d);
   }
+  if (goalId !== undefined) {
+    if (goalId === null) {
+      clauses.push('goal_id IS NULL');
+    } else {
+      clauses.push('goal_id = ?');
+      values.push(goalId);
+    }
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const order = range === 'today' ? 'created_at ASC' : 'date ASC, created_at ASC';
+  const rows = db
+    .prepare(`SELECT * FROM study_plan_items ${where} ORDER BY ${order}`)
+    .all(...values);
   return rows.map((row) => ({ ...row, confirmed: Boolean(row.confirmed) }));
 }
 
@@ -498,20 +733,25 @@ function planItemById(db, id) {
   return row ? { ...row, confirmed: Boolean(row.confirmed) } : null;
 }
 
+export function getPlanItem(db, id) {
+  return planItemById(db, id);
+}
+
 export function addPlanItem(db, {
   date,
   activity,
   targetMinutes = 20,
   nodeId = 'context-and-rag',
   source = 'user',
+  goalId = null,
 }) {
   const id = `plan_${randomUUID()}`;
   const ts = now();
   db.prepare(
     `INSERT INTO study_plan_items
-     (id, week_start, date, node_id, activity, target_minutes, status, source, confirmed, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'planned', ?, 1, ?, ?)`,
-  ).run(id, weekStartFor(date), date, nodeId, activity, targetMinutes, source, ts, ts);
+     (id, week_start, date, node_id, activity, target_minutes, status, source, confirmed, goal_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'planned', ?, 1, ?, ?, ?)`,
+  ).run(id, weekStartFor(date), date, nodeId, activity, targetMinutes, source, goalId, ts, ts);
   return planItemById(db, id);
 }
 
@@ -552,6 +792,72 @@ export function deletePlanItem(db, id) {
   return result.changes > 0;
 }
 
+export function replacePlannedPlanItems(db, { goalId = null, fromDate, items = [] }) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (goalId === null) {
+      db.prepare(
+        "DELETE FROM study_plan_items WHERE goal_id IS NULL AND date >= ? AND status = 'planned'",
+      ).run(fromDate);
+    } else {
+      db.prepare(
+        "DELETE FROM study_plan_items WHERE goal_id = ? AND date >= ? AND status = 'planned'",
+      ).run(goalId, fromDate);
+    }
+    const inserted = items.map((item) =>
+      addPlanItem(db, {
+        date: item.date,
+        activity: item.activity,
+        targetMinutes: item.target_minutes ?? 20,
+        nodeId: item.node_id ?? 'context-and-rag',
+        source: 'agent',
+        goalId,
+      }),
+    );
+    db.exec('COMMIT');
+    return inserted;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function getGoalWrongPoints(db, { goalId = null, limit = 8 } = {}) {
+  const rows =
+    goalId === null
+      ? db
+          .prepare(
+            `SELECT qa.missing_points_json, qq.public_json
+             FROM quiz_attempts qa
+             JOIN quiz_questions qq ON qq.id = qa.question_id
+             JOIN quiz_sessions qs ON qs.id = qq.session_id
+             WHERE qs.goal_id IS NULL AND qa.band IN ('half', 'off_topic', 'skipped')
+             ORDER BY qa.created_at DESC LIMIT ?`,
+          )
+          .all(limit)
+      : db
+          .prepare(
+            `SELECT qa.missing_points_json, qq.public_json
+             FROM quiz_attempts qa
+             JOIN quiz_questions qq ON qq.id = qa.question_id
+             JOIN quiz_sessions qs ON qs.id = qq.session_id
+             WHERE qs.goal_id = ? AND qa.band IN ('half', 'off_topic', 'skipped')
+             ORDER BY qa.created_at DESC LIMIT ?`,
+          )
+          .all(goalId, limit);
+  const points = [];
+  for (const row of rows) {
+    const missing = safeJson(row.missing_points_json, []);
+    if (Array.isArray(missing) && missing.length > 0) {
+      points.push(...missing.map(String));
+    } else {
+      const question = safeJson(row.public_json, {}).question;
+      if (question) points.push(String(question).slice(0, 40));
+    }
+  }
+  return [...new Set(points.map((point) => point.trim()).filter(Boolean))].slice(0, limit);
+}
+
 function applyPlanChange(db, unit, change) {
   const action = change.action ?? (change.id ? 'update' : 'add');
   if (action === 'add') {
@@ -561,6 +867,7 @@ function applyPlanChange(db, unit, change) {
       targetMinutes: change.target_minutes ?? change.targetMinutes ?? 10,
       nodeId: change.node_id ?? unit.node_id,
       source: 'agent',
+      goalId: getConversationGoal(db, unit.conversation_id)?.goal_id ?? null,
     });
   }
   if (action === 'update' && change.id) {
@@ -655,14 +962,29 @@ export function createQuizSession(db, {
   materialId = null,
   model = null,
   questions,
+  goalId,
+  kind = 'deep',
 }) {
   const id = `qs_${randomUUID()}`;
   const ts = now();
+  const resolvedGoalId = goalId === undefined ? goalSnapshotForUnit(db, unitId).goal_id : goalId;
+  const sessionKind = kind === 'quick' ? 'quick' : 'deep';
   db.prepare(
     `INSERT INTO quiz_sessions
-     (id, unit_id, node_id, material_id, status, question_count, current_index, model, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'ready', ?, 0, ?, ?, ?)`,
-  ).run(id, unitId, nodeId, materialId, questions.length, model, ts, ts);
+     (id, unit_id, node_id, material_id, status, question_count, current_index, model, kind, goal_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'ready', ?, 0, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    unitId,
+    nodeId,
+    materialId,
+    questions.length,
+    model,
+    sessionKind,
+    resolvedGoalId,
+    ts,
+    ts,
+  );
   const stmt = db.prepare(
     `INSERT INTO quiz_questions
      (id, session_id, ordinal, type, public_json, internal_json, source_chunk_ids_json, status, created_at)
@@ -701,12 +1023,21 @@ export function listQuizQuestions(db, sessionId) {
   }));
 }
 
-export function getActiveQuizSession(db, unitId) {
-  const row = db.prepare(
-    `SELECT * FROM quiz_sessions
-     WHERE unit_id = ? AND status IN ('ready', 'active') AND current_index < question_count
-     ORDER BY created_at DESC LIMIT 1`,
-  ).get(unitId);
+export function getActiveQuizSession(db, unitId, kind = 'deep') {
+  const rows = db
+    .prepare(
+      `SELECT * FROM quiz_sessions
+       WHERE unit_id = ? AND status IN ('ready', 'active') AND current_index < question_count
+       ORDER BY created_at DESC`,
+    )
+    .all(unitId);
+  const goalId = goalSnapshotForUnit(db, unitId).goal_id;
+  const wantedKind = kind === 'quick' ? 'quick' : 'deep';
+  const row = rows.find(
+    (item) =>
+      (item.goal_id ?? null) === (goalId ?? null) &&
+      (item.kind ?? 'deep') === wantedKind,
+  );
   return row ? getQuizSession(db, row.id) : null;
 }
 
@@ -801,6 +1132,7 @@ export function getState(db, conversationId) {
     .map((unit) => ({
       ...unit,
       active_question: safeJson(unit.active_question_json, null),
+      pending_quiz_topics: safeJson(unit.pending_quiz_topics_json, null),
     }));
   const turns = db
     .prepare(
@@ -827,13 +1159,15 @@ export function getState(db, conversationId) {
   const memory = db
     .prepare('SELECT * FROM memory_summaries WHERE (scope = ? AND scope_id = ?) OR (scope = ? AND scope_id = ?)')
     .all('conversation', conversationId, 'profile', '1');
+  const goal = parseGoalSnapshot(conversation.goal_snapshot_json);
   return {
     conversation,
+    goal,
     units,
     turns,
     messages,
     memory,
-    plan: getPlanItems(db, { range: 'all' }),
+    plan: getPlanItems(db, { range: 'all', goalId: goal.goal_id }),
     plan_requests: listPlanRequests(db, conversationId),
   };
 }

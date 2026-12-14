@@ -1,6 +1,6 @@
 import { normalizeTone } from './persona.mjs';
 
-const PHASES = ['explain', 'check', 'quiz', 'review', 'plan', 'chat'];
+const PHASES = ['explain', 'check', 'quiz', 'review', 'plan', 'goal', 'chat'];
 const KNOWLEDGE_RE = /什么是|是什么|为什么|如何|怎么|解释|区别|原理|流程|介绍|讲讲|说说|含义|作用|优缺点|对比|选型|方案|方法|步骤|指什么/;
 const MATERIAL_REF_RE = /(材料|资料|笔记|课件|章节|这一节|那一节|这段|这篇|这本书|书里|文中|文档|PDF|你给的|我上传|知识库|作者|原文|上面说|刚才说)/iu;
 const STUDY_TERM_EN_RE = /\b(?:RAG|Agent|LLM|AI|Transformer|embedding|chunk|token|prompt|API|SQL|LoRA|RLHF|QKV|Q\/K\/V|K\/V|TurnPlan|Outbox|Idempotency|Director|Guard|Scheduler|Memobase|Live2D|VRM|SSE|WebSocket|RRF|FTS|BM25|BGE|SQLite|Postgres|Redis|Flutter|Three\.?js)\b/iu;
@@ -8,7 +8,28 @@ const STUDY_TERM_CN_RE = /(检索|向量|大模型|模型|提示词|上下文|�
 const GENERAL_MARKER_RE = /(哪一?年|几几年|什么时候|哪一天|谁|哪里|哪个国家|多少|为什么|为啥|如何|怎么|介绍|讲讲|说说|对比|区别|历史|地理|科学|物理|化学|生物|数学|天气|新闻|常识|生活|健康|法律|金融|国家|城市|首都|人口|面积|成立|建立|发明|发现|诞生|出生|去世)/u;
 const DEFINITION_RE = /(什么是|是什么|指的是|解释一下|定义)/u;
 const FOLLOW_UP_RE = /^(为什么|那|这|它|他|她|继续|还有|然后|所以|具体|举个例子|展开|再说|呢)/u;
-const PLAN_RE = /(学习计划|制定.*计划|计划表|今天的计划|本周的计划|安排一下|怎么安排|今天.*(学什么|做什么|怎么学))/u;
+const PLAN_RE = /(学习计划|制定.*计划|重排.*计划|重新排.*计划|生成.*计划|按目标.*计划|计划表|今天的计划|本周的计划|安排一下|怎么安排|今天.*(学什么|做什么|怎么学))/u;
+
+export function extractGoalSwitch(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return null;
+  const patterns = [
+    /^(?:换(?:个|一下)?目标|改目标)(?:\s*[:：]\s*|\s+|$)(.*)$/u,
+    /^目标(?:改|换)(?:成|为|是)?\s*[:：]?\s*(.*)$/u,
+    /^我的目标是\s*[:：]?\s*(?!什么|啥)(.*)$/u,
+    /^我(?:现在)?不学.+?了[，,。\s]*(?:我要|我想|我准备)(.+)$/u,
+  ];
+  for (const pattern of patterns) {
+    const match = raw.match(pattern);
+    if (!match) continue;
+    const value = String(match[1] ?? '')
+      .trim()
+      .replace(/^[「『"“]+|[」』"”。！!？?]+$/gu, '')
+      .trim();
+    return value;
+  }
+  return null;
+}
 
 function classifyScope(text, options = {}) {
   if (MATERIAL_REF_RE.test(text)) return 'material';
@@ -34,8 +55,36 @@ export function route(userText, options = {}) {
   if (/开始复习/.test(text)) {
     return { phase: 'review', reason: 'keyword:start:review', needsKnowledge: false, startAssessment: true, scope: null };
   }
+  if (/快速陪练|快速测验|快速练习/.test(text)) {
+    return {
+      phase: 'quiz',
+      reason: 'keyword:quiz:quick',
+      needsKnowledge: false,
+      startAssessment: true,
+      scope: null,
+      quizKind: 'quick',
+    };
+  }
   if (/考考我|测验|出题|做题/.test(text)) {
-    return { phase: 'quiz', reason: 'keyword:quiz', needsKnowledge: false, startAssessment: true, scope: null };
+    return {
+      phase: 'quiz',
+      reason: 'keyword:quiz',
+      needsKnowledge: false,
+      startAssessment: true,
+      scope: null,
+      quizKind: 'deep',
+    };
+  }
+  const goalText = extractGoalSwitch(text);
+  if (goalText !== null) {
+    return {
+      phase: 'goal',
+      reason: 'keyword:goal',
+      needsKnowledge: false,
+      startAssessment: false,
+      scope: null,
+      goalText: goalText || null,
+    };
   }
   if (PLAN_RE.test(text)) {
     return { phase: 'plan', reason: 'keyword:plan', needsKnowledge: false, startAssessment: false, scope: null };
@@ -88,6 +137,7 @@ export function preface(phase, userText, options = {}) {
   if (phase === 'check') return '好，你先说，我来听有没有漏。';
   if (phase === 'command') return '收到。';
   if (phase === 'plan') return '我看一下你的学习计划。';
+  if (phase === 'goal') return '好，我帮你切换学习目标。';
   if (tone === 'familiar') return '我在，你说。';
   return '';
 }
@@ -174,7 +224,7 @@ function composeGroundedScore(mode, observations) {
       next.source_label,
     )}\n\n${questionPrompt(mode)}`;
   } else if (observations.quizComplete) {
-    answer += '\n\n这组 5 道题做完了。';
+    answer += `\n\n这组 ${question?.total ?? 5} 道题做完了。`;
   }
 
   return {
@@ -334,12 +384,83 @@ export function compose({ phase, userText, observations, memory, plan, citations
     return { answer, speech: answer, citations: [], command: { action } };
   }
 
+  if (phase === 'goal') {
+    if (observations.goalError) {
+      return { answer: observations.goalError, speech: observations.goalError, citations: [] };
+    }
+    const switched = observations.goalSwitch?.goal;
+    if (!switched) {
+      const answer = '你想换成什么学习目标？比如“换目标：准备面试”。';
+      return { answer, speech: answer, citations: [] };
+    }
+    const answer = `目标已切换为「${switched.text}」（每天 ${switched.daily_minutes} 分钟）。这个窗口之后的计划和出题会按新目标来；旧目标的计划和历史保留，其他旧窗口保持原目标。`;
+    return { answer, speech: answer, citations: [] };
+  }
+
   if (phase === 'plan') {
+    if (observations.planError) {
+      return { answer: observations.planError, speech: observations.planError, citations: [] };
+    }
+    if (observations.planProposal) {
+      const proposal = observations.planProposal;
+      const schemesText = proposal.schemes
+        .map(
+          (scheme) =>
+            `方案 ${scheme.id}｜${scheme.title}：${scheme.summary}\n${scheme.items
+              .map(
+                (item, index) =>
+                  `  ${index + 1}. ${item.date} ${item.activity}（${item.target_minutes} 分钟）`,
+              )
+              .join('\n')}`,
+        )
+        .join('\n\n');
+      const answer = `我按目标「${proposal.goal_text}」排了 ${proposal.schemes.length} 个方案（每天 ${proposal.daily_minutes} 分钟，共 7 天）：\n\n${schemesText}\n\n回复 A / B / C 采用，或说「换一批」。`;
+      const speech = `我按目标「${proposal.goal_text}」排了 ${proposal.schemes.length} 个方案，详细内容在屏幕上。回复 A、B 或 C 采用，或说换一批。`;
+      return { answer, speech, citations: [] };
+    }
+    if (observations.planSelected) {
+      const { scheme, plan: nextPlan } = observations.planSelected;
+      const answer = `好，已按方案 ${scheme.id}「${scheme.title}」更新计划：${(nextPlan ?? [])
+        .filter((item) => item.status === 'planned')
+        .slice(0, 7)
+        .map((item) => `${item.date} ${item.activity}（${item.target_minutes} 分钟）`)
+        .join('；')}。`;
+      return { answer, speech: `好，已按方案 ${scheme.id} 更新学习计划。`, citations: [] };
+    }
+    if (observations.planAlternativesApplied) {
+      const { option, target } = observations.planAlternativesApplied;
+      const answer = `好，已把「${target.activity}」换成：${option.activity}（${option.target_minutes} 分钟）。`;
+      return { answer, speech: answer, citations: [] };
+    }
+    if (observations.planAlternativesCancelled) {
+      const answer = '好，先不改这一项。';
+      return { answer, speech: answer, citations: [] };
+    }
+    if (observations.planRejectionQuestion) {
+      return {
+        answer: observations.planRejectionQuestion,
+        speech: observations.planRejectionQuestion,
+        citations: [],
+      };
+    }
+    if (observations.planAlternatives) {
+      const { target, options } = observations.planAlternatives;
+      const answer = `明白，是因为「${target.activity}」不想做。给你两个替代方案（保持 ${target.date} · ${target.target_minutes} 分钟）：\n${options
+        .map((option) => `${option.id}. ${option.activity}（${option.target_minutes} 分钟）`)
+        .join('\n')}\n回复 1 / 2 采用，或说「算了」。`;
+      return {
+        answer,
+        speech: `给你两个替代方案，回复 1 或 2 采用。`,
+        citations: [],
+      };
+    }
     const items = observations.plan?.items ?? plan ?? [];
+    const goalText = observations.planGoal?.text;
+    const goalPrefix = goalText ? `当前目标：${goalText}。` : '';
     const answer =
       items.length === 0
-        ? '今天还没有排计划。我建议先复习 Q/K/V，再读 RAG 的 2.2 节，20 分钟就够。'
-        : `今天/本周的计划是：${items
+        ? `${goalPrefix}今天还没有排计划。可以点「按目标生成计划」，或说“帮我制定学习计划”。`
+        : `${goalPrefix}今天/本周的计划是：${items
             .slice(0, 5)
             .map((item) => `${item.date} ${item.activity}（${item.target_minutes} 分钟）`)
             .join('；')}。你想按这个来，还是调一下？`;
@@ -353,6 +474,20 @@ export function compose({ phase, userText, observations, memory, plan, citations
   if (phase === 'quiz' || phase === 'interview' || phase === 'review') {
     if (observations.quizError) {
       return { answer: observations.quizError, speech: observations.quizError, citations: [] };
+    }
+    if (observations.quizTopics) {
+      const topics = observations.quizTopics.topics ?? [];
+      const prefix = observations.quizTopics.refreshed ? '换了一批考点：' : '我先整理了考点清单：';
+      const list = topics
+        .map((topic, index) => `${index + 1}. ${topic.title}${topic.summary ? `：${topic.summary}` : ''}`)
+        .join('\n');
+      const answer = `${prefix}\n\n${list}\n\n回复“确认”开始出 5 道题，或说“换一批”。`;
+      const speech = `我整理了 ${topics.length} 个考点。回复确认开始出题，或说换一批。`;
+      return { answer, speech, citations: [] };
+    }
+    if (observations.quizTopicsCancelled) {
+      const answer = '好，先不出题了。需要时再点一次「深度测验」。';
+      return { answer, speech: answer, citations: [] };
     }
     if (observations.quizAttempt) return composeGroundedScore(phase, observations);
     if (observations.quizPublic) return composeGroundedQuestion(phase, observations);

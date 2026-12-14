@@ -51,7 +51,8 @@ export async function scoreWithDeepSeek({
     .join('\n\n');
   const system = [
     '你是独立评分员，只按给定的 answer_key 和评分锚点评分。',
-    '你不参与出题，不补充材料外知识；不要因为回答很长或术语很多就给高分。',
+    '你不参与出题；有来源材料时以材料为准，没有来源材料时按 answer_key 和评分锚点评分。',
+    '不要因为回答很长或术语很多就给高分。',
     '必须区分：全对、对一半、跑题、跳过。',
     '只输出 JSON，不要 Markdown。',
     'JSON schema: {"score":0-5,"band":"full|half|off_topic|skipped","missing_points":["..."],"feedback":"中文反馈","confidence":0-1}',
@@ -59,7 +60,7 @@ export async function scoreWithDeepSeek({
   const user = [
     `题面：${question}`,
     `用户回答：${answer}`,
-    `来源材料：\n${sources}`,
+    `来源材料：\n${sources || '（本题为通识题，无来源材料）'}`,
     `answer_key：${JSON.stringify(answerKey)}`,
     `评分锚点：${JSON.stringify(rubric?.anchors ?? [])}`,
     '判断要求：',

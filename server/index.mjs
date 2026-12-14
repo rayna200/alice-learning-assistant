@@ -12,8 +12,13 @@ import {
   getConversation,
   getState,
   getUnit,
+  getPlanItem,
   getPlanItems,
   getMemory,
+  getActiveGoal,
+  getConversationGoal,
+  listLearningGoals,
+  switchGoal,
   addPlanItem,
   updatePlanItem,
   deletePlanItem,
@@ -156,6 +161,46 @@ app.patch('/api/settings', async (req, reply) => {
     patch.strict_material = body.strict_material;
   }
   return { settings: updatePreferences(db, patch) };
+});
+
+app.get('/api/goals', async (req) => {
+  const conversationId =
+    typeof req.query?.conversation_id === 'string' && req.query.conversation_id
+      ? req.query.conversation_id
+      : null;
+  return {
+    active: getActiveGoal(db),
+    goals: listLearningGoals(db),
+    conversation_goal: conversationId ? getConversationGoal(db, conversationId) : null,
+  };
+});
+
+app.post('/api/goals/switch', async (req, reply) => {
+  const body = req.body ?? {};
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!text) {
+    return reply.code(400).send({ code: 'GOAL_TEXT_REQUIRED', message: 'text is required' });
+  }
+  const dailyMinutes = body.daily_minutes === undefined ? 20 : Number(body.daily_minutes);
+  if (!Number.isInteger(dailyMinutes) || dailyMinutes < 5 || dailyMinutes > 120) {
+    return reply.code(400).send({
+      code: 'INVALID_DAILY_MINUTES',
+      message: 'daily_minutes must be an integer from 5 to 120',
+    });
+  }
+  const conversationId =
+    typeof body.conversation_id === 'string' && body.conversation_id ? body.conversation_id : null;
+  if (conversationId && !getConversation(db, conversationId)) {
+    return reply.code(404).send({ code: 'CONVERSATION_NOT_FOUND', message: 'conversation not found' });
+  }
+  const result = switchGoal(db, { text, dailyMinutes, conversationId });
+  return {
+    active: result.goal,
+    goal: result.goal,
+    archived: result.archived,
+    goals: listLearningGoals(db),
+    conversation_goal: conversationId ? getConversationGoal(db, conversationId) : null,
+  };
 });
 
 app.get('/api/materials', async () => ({ materials: listMaterials(db) }));
@@ -521,13 +566,15 @@ app.post('/api/conversations/:id/units', async (req, reply) => {
   const { node_id: nodeId = 'context-and-rag', teaching_mode: rawMode = 'explain' } = req.body ?? {};
   const teachingMode = SESSION_MODES.includes(rawMode) ? rawMode : 'explain';
   const id = createUnit(db, { conversationId: conversation.id, nodeId, teachingMode });
+  const goal = getConversationGoal(db, conversation.id);
   return reply.code(201).send({
     id,
     conversation_id: conversation.id,
     node_id: nodeId,
     teaching_mode: teachingMode,
     target_minutes: 20,
-    plan: getPlanItems(db, { range: 'today' }),
+    goal,
+    plan: getPlanItems(db, { range: 'today', goalId: goal?.goal_id ?? null }),
     memory: getMemory(db, 'profile', '1')?.summary ?? null,
   });
 });
@@ -571,19 +618,39 @@ function validPlanItem(fields, { partial = false } = {}) {
   return null;
 }
 
+function goalIdForUnit(unitId) {
+  const unit = getUnit(db, unitId);
+  if (!unit) return undefined;
+  return getConversationGoal(db, unit.conversation_id)?.goal_id ?? null;
+}
+
 app.post('/api/plan-items', async (req, reply) => {
   const fields = planItemFields(req.body);
   if (fields.date === undefined) fields.date = today();
   if (fields.activity === undefined) fields.activity = '复习';
   const error = validPlanItem(fields);
   if (error) return reply.code(400).send({ code: error, message: error });
+  const unitId = typeof req.body?.unit_id === 'string' && req.body.unit_id ? req.body.unit_id : null;
+  let goalId;
+  if (unitId) {
+    if (!getUnit(db, unitId)) {
+      return reply.code(404).send({ code: 'UNIT_NOT_FOUND', message: 'unit not found' });
+    }
+    goalId = goalIdForUnit(unitId) ?? null;
+  } else {
+    goalId = getActiveGoal(db)?.id ?? null;
+  }
   const item = addPlanItem(db, {
     date: fields.date,
     activity: fields.activity.trim(),
     targetMinutes: fields.target_minutes ?? 20,
     nodeId: fields.node_id ?? 'context-and-rag',
+    goalId,
   });
-  return reply.code(201).send({ item, plan: getPlanItems(db, { range: 'all' }) });
+  return reply.code(201).send({
+    item,
+    plan: getPlanItems(db, { range: 'all', goalId: item.goal_id ?? null }),
+  });
 });
 
 app.patch('/api/plan-items/:id', async (req, reply) => {
@@ -593,19 +660,31 @@ app.patch('/api/plan-items/:id', async (req, reply) => {
   if (fields.activity !== undefined) fields.activity = fields.activity.trim();
   const item = updatePlanItem(db, req.params.id, fields);
   if (!item) return reply.code(404).send({ code: 'PLAN_ITEM_NOT_FOUND', message: 'plan item not found' });
-  return { item, plan: getPlanItems(db, { range: 'all' }) };
+  return {
+    item,
+    plan: getPlanItems(db, { range: 'all', goalId: item.goal_id ?? null }),
+  };
 });
 
 app.delete('/api/plan-items/:id', async (req, reply) => {
-  const deleted = deletePlanItem(db, req.params.id);
-  if (!deleted) return reply.code(404).send({ code: 'PLAN_ITEM_NOT_FOUND', message: 'plan item not found' });
-  return { ok: true, plan: getPlanItems(db, { range: 'all' }) };
+  const existing = getPlanItem(db, req.params.id);
+  if (!existing) return reply.code(404).send({ code: 'PLAN_ITEM_NOT_FOUND', message: 'plan item not found' });
+  deletePlanItem(db, req.params.id);
+  return {
+    ok: true,
+    plan: getPlanItems(db, { range: 'all', goalId: existing.goal_id ?? null }),
+  };
 });
 
 app.post('/api/plan-change-requests/:id/confirm', async (req, reply) => {
   const result = confirmPlanChange(db, req.params.id);
   if (!result) return reply.code(404).send({ code: 'PLAN_CHANGE_NOT_FOUND', message: 'plan change not found' });
-  return { ...result, plan: getPlanItems(db, { range: 'all' }) };
+  const goalId = goalIdForUnit(result.request.unit_id);
+  const plan =
+    goalId === undefined
+      ? getPlanItems(db, { range: 'all' })
+      : getPlanItems(db, { range: 'all', goalId: goalId ?? null });
+  return { ...result, plan };
 });
 
 app.post('/api/plan-change-requests/:id/reject', async (req, reply) => {

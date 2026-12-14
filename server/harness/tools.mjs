@@ -6,6 +6,7 @@ import {
   scoreQuizAnswer,
 } from '../quiz.mjs';
 import { getPlan, recall, remember, updatePlan } from '../tools.mjs';
+import { getConversationGoal } from '../db.mjs';
 
 const SEARCH_SCHEMA = {
   type: 'function',
@@ -57,7 +58,28 @@ function validateGenerateQuiz(args) {
   if (nodeError) return nodeError;
   const materialError = optionalString(args.material_id, 'material_id');
   if (materialError) return materialError;
-  return { ok: true, args: { node_id: args.node_id ?? null, material_id: args.material_id ?? null } };
+  if (args.kind !== undefined && !['quick', 'deep'].includes(args.kind)) {
+    return argError('kind must be quick or deep');
+  }
+  let topics = [];
+  if (args.topics !== undefined) {
+    if (!Array.isArray(args.topics) || args.topics.length < 3 || args.topics.length > 5) {
+      return argError('topics must be an array of 3-5 strings');
+    }
+    topics = args.topics.map((topic) => (typeof topic === 'string' ? topic.trim() : ''));
+    if (topics.some((topic) => topic.length === 0 || topic.length > 200)) {
+      return argError('topics must be non-empty strings up to 200 chars');
+    }
+  }
+  return {
+    ok: true,
+    args: {
+      node_id: args.node_id ?? null,
+      material_id: args.material_id ?? null,
+      kind: args.kind ?? 'deep',
+      topics,
+    },
+  };
 }
 
 function validateScoreQuizAnswer(args) {
@@ -155,6 +177,9 @@ const PROGRAM_TOOLS = [
         nodeId: args.node_id ?? context.unit.node_id,
         profile: context.ctx?.profile ?? {},
         materialId: args.material_id,
+        kind: args.kind ?? 'deep',
+        goal: context.ctx?.goal ?? null,
+        topics: args.topics ?? [],
       }),
   },
   {
@@ -224,7 +249,15 @@ const PROGRAM_TOOLS = [
     domain: 'plan',
     timeoutMs: 1000,
     validate: validateGetPlan,
-    handler: ({ args, context }) => getPlan({ db: context.db, range: args.range }),
+    handler: ({ args, context }) => {
+      let goalId;
+      if (context.ctx?.goal) {
+        goalId = context.ctx.goal.goal_id ?? null;
+      } else if (context.conversation?.id) {
+        goalId = getConversationGoal(context.db, context.conversation.id)?.goal_id ?? null;
+      }
+      return getPlan({ db: context.db, range: args.range, goalId });
+    },
   },
   {
     name: 'propose_plan_change',

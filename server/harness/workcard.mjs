@@ -73,6 +73,7 @@ export function buildWorkcard({ unit, phase, routed, userText, stepKind, config,
       question_no: null,
     },
     context_snapshot: {
+      goal: ctx?.goal ?? null,
       plan: summarizePlan(ctx?.plan),
       memory: summarizeMemory(ctx?.memory),
       quiz: summarizeQuiz(unit),

@@ -127,6 +127,24 @@ type TurnPlan = {
   motion?: { name?: string; intensity?: number; duration_ms?: number } | null;
 };
 
+type GoalSnapshot = {
+  goal_id: string | null;
+  text: string | null;
+  daily_minutes: number;
+  captured_at?: string | null;
+};
+
+type QuizTopic = {
+  id: string;
+  title: string;
+  summary: string;
+};
+
+type PendingQuizTopics = {
+  goal_id?: string | null;
+  topics: QuizTopic[];
+};
+
 type TurnResult = {
   turn_id: string;
   phase: string;
@@ -167,7 +185,9 @@ type TurnResult = {
     } | null;
   };
   active_question?: { question: string; index?: number; mode?: string } | null;
+  pending_quiz_topics?: PendingQuizTopics | null;
   pending_plan_change?: { id: string; change: PlanChange } | null;
+  goal?: GoalSnapshot | null;
   memory: {
     unit?: { summary?: string };
     conversation?: { summary?: string };
@@ -206,12 +226,14 @@ type StateMessage = {
 
 type ConversationState = {
   conversation: { id: string; title: string };
+  goal?: GoalSnapshot | null;
   units: {
     id: string;
     node_id: string;
     target_minutes: number;
     teaching_mode?: string;
     active_question?: { question: string; index?: number; mode?: string } | null;
+    pending_quiz_topics?: PendingQuizTopics | null;
   }[];
   messages: StateMessage[];
   memory: { scope: string; scope_id: string; summary: string }[];
@@ -242,6 +264,7 @@ const PHASE_LABELS: Record<string, string> = {
   interview: '模拟面试',
   review: '复习',
   plan: '计划',
+  goal: '目标',
   chat: '闲聊',
   command: '命令',
 };
@@ -308,9 +331,12 @@ function buildRoundSummary(trace: TurnResult | null, question: string) {
     const next = trace.active_question ? '下一题已准备好。' : '本轮测验结束。';
     return `本轮完成 1 道题${score ? `：得分 ${score}` : ''}（${bandLabel(trace.agent.band)}）。${next}`;
   }
-  if (trace.phase === 'plan') return '本轮查看了学习计划。';
+  if (trace.phase === 'plan') return '本轮处理了学习计划。';
+  if (trace.phase === 'goal') return '本轮切换了学习目标。';
   if (trace.phase === 'review') return '本轮进行了复习回忆。';
   if (trace.phase === 'quiz' || trace.phase === 'interview') {
+    if (trace.agent?.action === 'quiz_topics') return '本轮整理了考点清单，等你确认或换一批。';
+    if (trace.agent?.action === 'quiz_topics_cancelled') return '本轮取消了深度出题。';
     return trace.agent?.action === 'ask' ? '本轮出了一道题，等你作答。' : '本轮进行了测验。';
   }
   if (trace.phase === 'command') return '本轮执行了一个控制命令。';
@@ -496,6 +522,12 @@ export default function AgentSidebar() {
   const [info, setInfo] = useState('正在创建会话…');
   const [messages, setMessages] = useState<ChatMessage[]>([INITIAL_MESSAGE]);
   const [plan, setPlan] = useState<PlanItem[]>([]);
+  const [goal, setGoal] = useState<GoalSnapshot | null>(null);
+  const [editingGoal, setEditingGoal] = useState(false);
+  const [goalDraftText, setGoalDraftText] = useState('');
+  const [goalDraftMinutes, setGoalDraftMinutes] = useState(20);
+  const [goalError, setGoalError] = useState('');
+  const [goalSaving, setGoalSaving] = useState(false);
   const [memory, setMemory] = useState('还没有记忆');
   const [trace, setTrace] = useState<TurnResult | null>(null);
   const [citations, setCitations] = useState<Citation[]>([]);
@@ -519,6 +551,7 @@ export default function AgentSidebar() {
     index?: number;
     mode?: string;
   } | null>(null);
+  const [pendingQuizTopics, setPendingQuizTopics] = useState<PendingQuizTopics | null>(null);
   const [planRequests, setPlanRequests] = useState<PlanRequest[]>([]);
   const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
   const [addingPlan, setAddingPlan] = useState(false);
@@ -565,8 +598,10 @@ export default function AgentSidebar() {
         .find((message) => message.role === 'assistant');
       setMode(normalizeMode(unit.teaching_mode));
       setActiveQuestion(unit.active_question ?? null);
+      setPendingQuizTopics(unit.pending_quiz_topics ?? null);
       setMessages(restoredMessages);
       setCitations(lastAssistant?.citations ?? []);
+      setGoal(state.goal ?? null);
       setPlan(state.plan ?? []);
       setPlanRequests(state.plan_requests ?? []);
       setMemory(memorySummary(state.memory ?? [], state.conversation.id));
@@ -595,6 +630,7 @@ export default function AgentSidebar() {
         node_id: string;
         target_minutes: number;
         teaching_mode?: string;
+        goal?: GoalSnapshot | null;
         plan?: PlanItem[];
         memory?: string | null;
       };
@@ -602,6 +638,8 @@ export default function AgentSidebar() {
       setInfo(`${conv.title} · 当前节点 ${unit.node_id} · 目标 ${unit.target_minutes} 分钟`);
       setMode(normalizeMode(unit.teaching_mode));
       setActiveQuestion(null);
+      setPendingQuizTopics(null);
+      setGoal(unit.goal ?? null);
       setPlan(unit.plan ?? []);
       setPlanRequests([]);
       setCitations([]);
@@ -687,6 +725,7 @@ export default function AgentSidebar() {
       if (!detail?.assistantId || !detail.sentence || detail.kind === 'preface') return;
       const state = revealRef.current.get(detail.assistantId);
       if (!state) return;
+      if (state.full && state.cursor >= state.full.length) return;
       if (state.full) {
         const index = state.full.indexOf(detail.sentence, state.cursor);
         if (index >= 0) {
@@ -950,7 +989,12 @@ export default function AgentSidebar() {
         state.shown = '';
         state.cursor = 0;
       }
-      if (!result.speech?.trim()) {
+      const showFullImmediately =
+        result.phase === 'plan' ||
+        result.phase === 'goal' ||
+        result.agent?.action === 'quiz_topics' ||
+        result.agent?.action === 'quiz_topics_cancelled';
+      if (!result.speech?.trim() || showFullImmediately) {
         state.shown = state.full;
         state.cursor = state.full.length;
       }
@@ -976,6 +1020,10 @@ export default function AgentSidebar() {
       );
       if (result.mode) setMode(normalizeMode(result.mode));
       setActiveQuestion(result.active_question ?? null);
+      if (result.pending_quiz_topics !== undefined) {
+        setPendingQuizTopics(result.pending_quiz_topics ?? null);
+      }
+      if (result.goal) setGoal(result.goal);
       if (result.pending_plan_change) {
         const pending = result.pending_plan_change;
         setPlanRequests((current) => [
@@ -1119,7 +1167,7 @@ export default function AgentSidebar() {
       if (!doneResult) throw new Error('stream ended without done');
       flushSentences(true);
       applyResult(doneResult);
-      if (sentenceCount === 0 && doneResult.speech?.trim()) {
+      if (answer.trim().length === 0 && doneResult.speech?.trim()) {
         window.dispatchEvent(
           new CustomEvent('alice:speak', {
             detail: {
@@ -1160,6 +1208,7 @@ export default function AgentSidebar() {
     const previous = mode;
     setMode(next);
     setActiveQuestion(null);
+    setPendingQuizTopics(null);
     setModeError('');
     setSwitchingMode(true);
     window.dispatchEvent(new CustomEvent('alice:speak-reset'));
@@ -1209,6 +1258,59 @@ export default function AgentSidebar() {
     setPlanError('');
   }
 
+  function startEditGoal() {
+    setEditingGoal(true);
+    setGoalDraftText(goal?.text ?? '');
+    setGoalDraftMinutes(goal?.daily_minutes ?? 20);
+    setGoalError('');
+  }
+
+  async function saveGoal() {
+    const text = goalDraftText.trim();
+    if (!text) {
+      setGoalError('请填写学习目标');
+      return;
+    }
+    const minutes = Number(goalDraftMinutes);
+    if (!Number.isInteger(minutes) || minutes < 5 || minutes > 120) {
+      setGoalError('每天分钟数需在 5–120 之间');
+      return;
+    }
+    if (!conversationId) return;
+    setGoalSaving(true);
+    setGoalError('');
+    try {
+      const res = await fetch('/api/goals/switch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          daily_minutes: minutes,
+          conversation_id: conversationId,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        conversation_goal?: GoalSnapshot;
+        message?: string;
+      };
+      if (!res.ok) throw new Error(data.message || `保存目标失败 (${res.status})`);
+      if (data.conversation_goal) setGoal(data.conversation_goal);
+      setPendingQuizTopics(null);
+      const stateRes = await fetch(`/api/conversations/${conversationId}/state`);
+      if (stateRes.ok) {
+        const state = (await stateRes.json()) as ConversationState;
+        setGoal(state.goal ?? data.conversation_goal ?? null);
+        setPlan(state.plan ?? []);
+        setPlanRequests(state.plan_requests ?? []);
+      }
+      setEditingGoal(false);
+    } catch (error) {
+      setGoalError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setGoalSaving(false);
+    }
+  }
+
   async function savePlanEdit() {
     if (!editingPlanId) return;
     setPlanError('');
@@ -1242,6 +1344,7 @@ export default function AgentSidebar() {
           date: planDraft.date,
           activity: planDraft.activity,
           target_minutes: planDraft.target_minutes,
+          unit_id: unitId ?? undefined,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as { plan?: PlanItem[]; message?: string };
@@ -1523,8 +1626,47 @@ export default function AgentSidebar() {
                 跳过当前题
               </button>
             </div>
+          ) : pendingQuizTopics?.topics?.length ? (
+            <div className="agent-active-question">
+              <p className="agent-muted">
+                待确认考点：{pendingQuizTopics.topics.map((topic) => topic.title).join('、')}
+              </p>
+              <div className="agent-plan-actions">
+                <button type="button" onClick={() => void send('确认出题')} disabled={busy}>
+                  确认出题
+                </button>
+                <button type="button" onClick={() => void send('换一批')} disabled={busy}>
+                  换一批
+                </button>
+                <button type="button" onClick={() => void send('取消')} disabled={busy}>
+                  取消
+                </button>
+              </div>
+            </div>
           ) : mode === 'explain' ? (
             <p className="agent-muted">直接提问即可；也可以切到测验、模拟面试或复习。</p>
+          ) : mode === 'quiz' ? (
+            <>
+              <button
+                type="button"
+                className="agent-mode-start"
+                disabled={busy || switchingMode || !unitId}
+                onClick={() => void send('开始快速陪练')}
+              >
+                快速陪练（3 题）
+              </button>
+              <button
+                type="button"
+                className="agent-mode-start"
+                disabled={busy || switchingMode || !unitId}
+                onClick={startMode}
+              >
+                深度测验（5 题）
+              </button>
+              <p className="agent-muted">
+                快速陪练 3 题混合题型，材料优先、可通识；深度测验保留 5 题 5 题型。
+              </p>
+            </>
           ) : (
             <>
               <button
@@ -1715,6 +1857,53 @@ export default function AgentSidebar() {
             + 添加
           </button>
         </div>
+
+        <p className="agent-muted">
+          目标：{goal?.text || '未设目标'} · 每天 {goal?.daily_minutes ?? 20} 分钟{' '}
+          <button
+            type="button"
+            className="agent-link"
+            onClick={startEditGoal}
+            disabled={busy || goalSaving}
+          >
+            {goal?.text ? '换目标' : '设置目标'}
+          </button>
+        </p>
+
+        {editingGoal && (
+          <div className="agent-plan-edit">
+            <input
+              value={goalDraftText}
+              placeholder="例如：两周搞懂 RAG 与 Agent 基础"
+              onChange={(event) => setGoalDraftText(event.target.value)}
+            />
+            <div className="agent-plan-edit-row">
+              <input
+                type="number"
+                min={5}
+                max={120}
+                value={goalDraftMinutes}
+                onChange={(event) => setGoalDraftMinutes(Number(event.target.value))}
+              />
+              <button type="button" onClick={() => void saveGoal()} disabled={goalSaving}>
+                {goalSaving ? '保存中…' : '保存目标'}
+              </button>
+              <button type="button" onClick={() => setEditingGoal(false)} disabled={goalSaving}>
+                取消
+              </button>
+            </div>
+            {goalError && <p className="agent-error">{goalError}</p>}
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="agent-mode-start"
+          onClick={() => void send('帮我制定学习计划')}
+          disabled={busy || !unitId}
+        >
+          按目标生成计划
+        </button>
 
         {planRequests.length > 0 && (
           <div className="agent-plan-requests">

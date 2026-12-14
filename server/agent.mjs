@@ -4,13 +4,21 @@ import {
   addMessage,
   addToolCall,
   clearActiveQuestion,
+  clearPendingQuizTopics,
   createTurn,
   finishTurn,
   getActiveQuestion,
+  getGoalWrongPoints,
+  getPendingQuizTopics,
+  getPlanItems,
+  getPlanState,
   getQuizSession,
   getUnitContext,
   normalizeMode,
   setActiveQuestion,
+  setPendingQuizTopics,
+  setPlanState,
+  switchGoal,
 } from './db.mjs';
 import { compose as composeMock, affectFor, preface, route } from './mock-llm.mjs';
 import { normalizeTone } from './persona.mjs';
@@ -27,7 +35,20 @@ import {
   mimoCompose,
   mimoComposeStream,
   mimoGeneralCompose,
+  mimoGeneratePlan,
+  mimoGenerateQuizTopics,
 } from './providers/mimo.mjs';
+import {
+  applyPlanAlternative,
+  applyPlanScheme,
+  buildPlanAlternatives,
+  clearPendingAlternatives,
+  detectPlanAction,
+  generatePlanProposal,
+  matchPlanItemTarget,
+  matchProposalTarget,
+} from './plan.mjs';
+import { listMaterials } from './kb/store.mjs';
 import {
   ollamaChatEnabled,
   ollamaCompose,
@@ -43,7 +64,9 @@ import {
   updatePlan,
 } from './tools.mjs';
 import {
+  createQuizTopics,
   currentQuestion,
+  detectQuizTopicAction,
   getExistingQuizSession,
   markQuizSessionStale,
   quizQuestionIsStale,
@@ -68,6 +91,23 @@ function eventPayload(trace) {
   };
 }
 
+function publicTopicList(topics = []) {
+  return topics.map((topic) => ({
+    id: topic.id,
+    title: topic.title,
+    summary: topic.summary ?? '',
+    source_label: topic.sourceLabel ?? null,
+  }));
+}
+
+function publicPendingTopics(state) {
+  if (!state?.topics?.length) return null;
+  return {
+    goal_id: state.goal_id ?? null,
+    topics: publicTopicList(state.topics),
+  };
+}
+
 function localTomorrow() {
   const d = new Date();
   d.setDate(d.getDate() + 1);
@@ -75,6 +115,62 @@ function localTomorrow() {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+async function gatherPlanMaterials({
+  db,
+  goalText,
+  nodeId,
+  embeddingProvider,
+  retrievalConfig,
+  reranker,
+}) {
+  const materials = [];
+  const seen = new Set();
+  const push = (title, chapter, section) => {
+    const cleanTitle = String(title ?? '').trim();
+    if (!cleanTitle) return;
+    const key = `${cleanTitle}|${chapter ?? ''}|${section ?? ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    materials.push({
+      title: cleanTitle,
+      chapter: String(chapter ?? '').trim(),
+      section: String(section ?? '').trim(),
+    });
+  };
+  try {
+    const retrieval = await searchMaterials({
+      db,
+      query: goalText,
+      nodeId,
+      topK: 4,
+      provider: embeddingProvider,
+      config: retrievalConfig,
+      reranker,
+    });
+    for (const hit of retrieval?.hits ?? []) {
+      push(
+        hit.material_title,
+        hit.chapter_title ?? hit.chapter,
+        hit.section_title ?? hit.section,
+      );
+    }
+  } catch {
+    // 检索不可用时退回材料标题列表
+  }
+  if (materials.length === 0) {
+    try {
+      for (const material of listMaterials(db)) {
+        if (material.role === 'artifact' || material.status !== 'ready') continue;
+        push(material.title, '', '');
+        if (materials.length >= 6) break;
+      }
+    } catch {
+      // 材料列表不可用时按无材料生成
+    }
+  }
+  return materials.slice(0, 6);
 }
 
 function toActiveQuestion(question, sessionId, mode) {
@@ -279,11 +375,34 @@ export async function runTurn(db, {
   addMessage(db, { turnId, role: 'user', text: userText });
   addEvent(db, { turnId, type: 'turn_start', payload: { userText, mode, sessionMode } });
 
+  const initialPlanState = getPlanState(db, conversation.id);
+  const initialPendingTopics = getPendingQuizTopics(db, unit.id);
   const routed = route(userText, { recentTurns: ctx.recentTurns, nodeId: unit.node_id });
   const isGeneral = routed.scope === 'general';
+  let planAction = detectPlanAction(userText, initialPlanState);
+  if (!planAction && initialPlanState.pending_rejection && routed.phase === 'chat') {
+    planAction = { kind: 'rejection_reason' };
+  }
+  let topicAction = detectQuizTopicAction(userText, initialPendingTopics);
   let phase = routed.phase;
-  if (activeQuestion && routed.phase !== 'command' && routed.phase !== 'plan' && !isGeneral) {
+  const requestedQuizKind =
+    phase === 'quiz' && routed.quizKind === 'quick' ? 'quick' : 'deep';
+  if (
+    activeQuestion &&
+    routed.phase !== 'command' &&
+    routed.phase !== 'plan' &&
+    routed.phase !== 'goal' &&
+    !isGeneral
+  ) {
     phase = activeQuestion.mode ?? 'quiz';
+    planAction = null;
+    topicAction = null;
+  } else if (planAction && ['chat', 'plan'].includes(routed.phase)) {
+    phase = 'plan';
+    topicAction = null;
+  } else if (topicAction) {
+    phase = 'quiz';
+    planAction = null;
   } else if (
     ['quiz', 'interview', 'review'].includes(sessionMode) &&
     routed.startAssessment
@@ -291,7 +410,11 @@ export async function runTurn(db, {
     phase = sessionMode;
   }
   db.prepare('UPDATE turns SET intent = ? WHERE id = ?').run(phase, turnId);
-  addEvent(db, { turnId, type: 'route', payload: { ...routed, phase, sessionMode } });
+  addEvent(db, {
+    turnId,
+    type: 'route',
+    payload: { ...routed, phase, sessionMode, plan_action: planAction?.kind ?? null },
+  });
 
   const pre = preface(phase, userText, {
     scoring: Boolean(activeQuestion),
@@ -449,9 +572,166 @@ export async function runTurn(db, {
   }
 
   if (!harnessComposed) {
-  if (phase === 'plan') {
-    observations.plan = await callProgram('get_plan', { range: 'today' });
-    if (observations.plan) observations.plan = { items: observations.plan };
+  if (phase === 'goal') {
+    const goalText = routed.goalText;
+    if (!goalText) {
+      observations.goalError = '你想换成什么学习目标？比如“换目标：准备面试”。';
+    } else {
+      try {
+        const dailyMinutes = ctx.goal?.daily_minutes ?? 20;
+        const switched = switchGoal(db, {
+          text: goalText,
+          dailyMinutes,
+          conversationId: conversation.id,
+        });
+        ctx.goal = switched.snapshot;
+        ctx.conversation.goal_snapshot_json = JSON.stringify(switched.snapshot);
+        setPlanState(db, conversation.id, {});
+        clearPendingQuizTopics(db, unit.id);
+        observations.goalSwitch = switched;
+        observations.plan = {
+          items: getPlanItems(db, {
+            range: 'all',
+            goalId: switched.snapshot.goal_id,
+          }).slice(0, 8),
+        };
+      } catch (error) {
+        observations.goalError = `切换目标失败：${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+  } else if (phase === 'plan') {
+    const currentPlanState = getPlanState(db, conversation.id);
+    const action = planAction ?? { kind: 'view' };
+    const goal = ctx.goal ?? { goal_id: null, text: null, daily_minutes: 20 };
+    if (action.kind === 'generate' || action.kind === 'regenerate') {
+      if (!goal.text) {
+        observations.planError =
+          '还没有学习目标。请先在“学习计划”卡片里设置目标，或说“换目标：……”。';
+      } else {
+        onEvent?.({ type: 'progress', stage: 'plan', label: '生成学习计划' });
+        const materials = await gatherPlanMaterials({
+          db,
+          goalText: goal.text,
+          nodeId: unit.node_id,
+          embeddingProvider,
+          retrievalConfig,
+          reranker,
+        });
+        const weakPoints = getGoalWrongPoints(db, {
+          goalId: goal.goal_id ?? null,
+          limit: 8,
+        });
+        const generateText = mimoEnabled()
+          ? async ({ system, user }) =>
+              (
+                await mimoGeneratePlan({
+                  system,
+                  user,
+                  timeoutMs: 15000,
+                  maxCompletionTokens: 900,
+                })
+              ).text
+          : null;
+        const proposal = await generatePlanProposal({
+          goal,
+          dailyMinutes: goal.daily_minutes ?? 20,
+          materials,
+          weakPoints,
+          unitNodeId: unit.node_id,
+          generateText,
+        });
+        setPlanState(db, conversation.id, {
+          proposal,
+          pending_rejection: null,
+          pending_alternatives: null,
+        });
+        observations.planProposal = proposal;
+        observations.planAction = action.kind;
+      }
+    } else if (action.kind === 'select') {
+      onEvent?.({ type: 'progress', stage: 'plan', label: '更新学习计划' });
+      const applied = applyPlanScheme(db, {
+        conversationId: conversation.id,
+        goal,
+        schemeId: action.schemeId,
+      });
+      if (applied.error) {
+        observations.planError =
+          applied.error === 'NO_PROPOSAL'
+            ? '现在没有待确认的计划方案，先让我生成一个吧。'
+            : applied.error === 'GOAL_CHANGED'
+              ? '这个方案是按旧目标生成的，请重新生成计划。'
+              : `没有找到方案 ${action.schemeId}。`;
+      } else {
+        observations.planSelected = applied;
+        observations.plan = { items: applied.plan };
+      }
+    } else if (action.kind === 'reject') {
+      const target =
+        matchPlanItemTarget(db, {
+          goalId: goal.goal_id ?? null,
+          targetText: action.targetText,
+        }) ?? matchProposalTarget(currentPlanState.proposal, action.targetText);
+      if (!target) {
+        observations.planError = `我在学习计划里没找到「${action.targetText}」，能说一下具体是哪天的哪项吗？`;
+      } else {
+        const pendingRejection = {
+          target_text: action.targetText,
+          target,
+          created_at: new Date().toISOString(),
+        };
+        setPlanState(db, conversation.id, {
+          ...currentPlanState,
+          pending_rejection: pendingRejection,
+          pending_alternatives: null,
+        });
+        observations.planRejectionQuestion = `为什么不想做「${target.activity}」？是太难、没时间、已经会了，还是不感兴趣？`;
+      }
+    } else if (action.kind === 'rejection_reason') {
+      const pending = currentPlanState.pending_rejection;
+      if (!pending?.target) {
+        observations.planError = '我现在没有待调整的计划项，可以再说一次你不想做哪一项。';
+      } else {
+        const options = buildPlanAlternatives({
+          reason: userText,
+          target: pending.target,
+          defaultNodeId: unit.node_id,
+        });
+        setPlanState(db, conversation.id, {
+          proposal: currentPlanState.proposal,
+          pending_rejection: null,
+          pending_alternatives: { target: pending.target, reason: userText, options },
+        });
+        observations.planAlternatives = { target: pending.target, options };
+      }
+    } else if (
+      action.kind === 'confirm_alternative' ||
+      action.kind === 'cancel_alternatives'
+    ) {
+      if (action.kind === 'cancel_alternatives') {
+        clearPendingAlternatives(db, conversation.id);
+        observations.planAlternativesCancelled = true;
+      } else {
+        const applied = applyPlanAlternative(db, {
+          conversationId: conversation.id,
+          choice: action.choice,
+        });
+        if (applied.error) {
+          observations.planError = '替代方案还没准备好，再说一次“不想做……”试试。';
+        } else {
+          observations.planAlternativesApplied = applied;
+          if (applied.item) {
+            observations.plan = {
+              items: getPlanItems(db, { range: 'all', goalId: goal.goal_id ?? null }),
+            };
+          }
+        }
+      }
+    } else {
+      observations.plan = await callProgram('get_plan', { range: 'today' });
+      if (observations.plan) observations.plan = { items: observations.plan };
+      observations.planGoal = goal;
+    }
   } else if (phase === 'command') {
     const action = /停止|别说了/.test(userText)
       ? 'stop'
@@ -517,11 +797,11 @@ export async function runTurn(db, {
     }
   } else if (
     ['quiz', 'interview', 'review'].includes(phase) &&
-    (activeQuestion || routed.startAssessment) &&
+    (activeQuestion || routed.startAssessment || topicAction) &&
     !(sessionMode === 'explain' && phase === 'review' && !activeQuestion)
   ) {
     if (sessionMode === 'explain') {
-      observations.quizError = '请先在右侧切到「测验」模式，我再按你的材料出 5 道题。';
+      observations.quizError = '请先在右侧切到「测验」模式，我再按你的材料出题。';
     } else if (
       activeQuestion?.session_id &&
       activeQuestion?.question_id &&
@@ -624,34 +904,172 @@ export async function runTurn(db, {
         }
       }
       }
+    } else if (topicAction) {
+      const pending = initialPendingTopics;
+      if (sessionMode !== 'quiz') {
+        observations.quizError = '请先在右侧切到「测验」模式。';
+      } else if (!pending?.topics?.length) {
+        observations.quizError = '考点清单已失效，再点一次「深度测验」重新整理。';
+      } else if (topicAction.kind === 'cancel') {
+        clearPendingQuizTopics(db, unit.id);
+        observations.quizTopicsCancelled = true;
+      } else if (topicAction.kind === 'refresh') {
+        onEvent?.({ type: 'progress', stage: 'quiz', label: '换一批考点' });
+        const generateText = mimoEnabled()
+          ? async ({ system, user }) =>
+              (await mimoGenerateQuizTopics({ system, user, timeoutMs: 30000 })).text
+          : null;
+        try {
+          const created = await createQuizTopics(db, {
+            unit,
+            nodeId: unit.node_id,
+            profile: ctx.profile,
+            goal: ctx.goal,
+            materialId: pending.material_id ?? null,
+            previousTopics: pending.topics.map((topic) => topic.title),
+            generateText,
+            embeddingProvider,
+            retrievalConfig,
+            reranker,
+          });
+          const nextState = {
+            topics: created.topics,
+            node_id: unit.node_id,
+            material_id: created.materialId,
+            goal_id: ctx.goal?.goal_id ?? null,
+            created_at: new Date().toISOString(),
+          };
+          setPendingQuizTopics(db, unit.id, nextState);
+          observations.quizTopics = {
+            topics: publicTopicList(created.topics),
+            refreshed: true,
+          };
+        } catch (error) {
+          observations.quizError = `换考点失败：${
+            error instanceof Error ? error.message : String(error)
+          }`;
+        }
+      } else if (topicAction.kind === 'confirm') {
+        if ((pending.goal_id ?? null) !== (ctx.goal?.goal_id ?? null)) {
+          clearPendingQuizTopics(db, unit.id);
+          observations.quizError = '这份考点是按旧目标整理的，请重新开始深度测验。';
+        } else {
+          onEvent?.({ type: 'progress', stage: 'quiz', label: '按考点出题' });
+          const topicsArg = pending.topics.map((topic) =>
+            `${topic.title}${topic.summary ? `：${topic.summary}` : ''}`,
+          );
+          const session = await callProgram(
+            'generate_quiz',
+            {
+              node_id: unit.node_id,
+              kind: 'deep',
+              material_id: pending.material_id ?? null,
+              topics: topicsArg,
+            },
+            {
+              traceResult: (result) => ({
+                session_id: result.id,
+                question_count: result.question_count,
+                current_index: result.current_index,
+              }),
+            },
+          );
+          if (!session) {
+            observations.quizError =
+              '出题失败：知识库材料不可用，或 MiMo 不可用。请先检查材料/LLM_MODE。';
+          } else {
+            clearPendingQuizTopics(db, unit.id);
+            const question = currentQuestion(session);
+            if (question) {
+              const active = toActiveQuestion(question, session.id, sessionMode);
+              setActiveQuestion(db, unitId, active);
+              observations.quizPublic = question.public;
+              observations.activeQuestion = active;
+            } else {
+              observations.quizComplete = true;
+            }
+          }
+        }
+      }
     } else {
       if (activeQuestion) clearActiveQuestion(db, unitId);
-      let session = getExistingQuizSession(db, unit.id);
-      if (!session) {
-        session = await callProgram(
-          'generate_quiz',
-          { node_id: unit.node_id },
-          {
-            traceResult: (result) => ({
-              session_id: result.id,
-              question_count: result.question_count,
-              current_index: result.current_index,
-            }),
-          },
-        );
-      }
-      if (!session) {
-        observations.quizError =
-          '出题失败：知识库里没有可出题材料，或 MiMo 不可用。请先上传材料/检查 LLM_MODE。';
-      } else {
-        const question = currentQuestion(session);
-        if (question) {
-          const active = toActiveQuestion(question, session.id, sessionMode);
-          setActiveQuestion(db, unitId, active);
-          observations.quizPublic = question.public;
-          observations.activeQuestion = active;
+      if (phase === 'quiz' && requestedQuizKind === 'deep' && sessionMode === 'quiz') {
+        const existing = getExistingQuizSession(db, unit.id, 'deep');
+        if (existing) {
+          clearPendingQuizTopics(db, unit.id);
+          const question = currentQuestion(existing);
+          if (question) {
+            const active = toActiveQuestion(question, existing.id, sessionMode);
+            setActiveQuestion(db, unitId, active);
+            observations.quizPublic = question.public;
+            observations.activeQuestion = active;
+          } else {
+            observations.quizComplete = true;
+          }
         } else {
-          observations.quizComplete = true;
+          onEvent?.({ type: 'progress', stage: 'quiz', label: '整理考点清单' });
+          const generateText = mimoEnabled()
+            ? async ({ system, user }) =>
+                (await mimoGenerateQuizTopics({ system, user, timeoutMs: 30000 })).text
+            : null;
+          try {
+            const created = await createQuizTopics(db, {
+              unit,
+              nodeId: unit.node_id,
+              profile: ctx.profile,
+              goal: ctx.goal,
+              generateText,
+              embeddingProvider,
+              retrievalConfig,
+              reranker,
+            });
+            const nextState = {
+              topics: created.topics,
+              node_id: unit.node_id,
+              material_id: created.materialId,
+              goal_id: ctx.goal?.goal_id ?? null,
+              created_at: new Date().toISOString(),
+            };
+            setPendingQuizTopics(db, unit.id, nextState);
+            observations.quizTopics = {
+              topics: publicTopicList(created.topics),
+              refreshed: false,
+            };
+          } catch (error) {
+            observations.quizError = `整理考点失败：${
+              error instanceof Error ? error.message : String(error)
+            }`;
+          }
+        }
+      } else {
+        clearPendingQuizTopics(db, unit.id);
+        let session = getExistingQuizSession(db, unit.id, requestedQuizKind);
+        if (!session) {
+          session = await callProgram(
+            'generate_quiz',
+            { node_id: unit.node_id, kind: requestedQuizKind },
+            {
+              traceResult: (result) => ({
+                session_id: result.id,
+                question_count: result.question_count,
+                current_index: result.current_index,
+              }),
+            },
+          );
+        }
+        if (!session) {
+          observations.quizError =
+            '出题失败：知识库里没有可出题材料，或 MiMo 不可用。请先上传材料/检查 LLM_MODE。';
+        } else {
+          const question = currentQuestion(session);
+          if (question) {
+            const active = toActiveQuestion(question, session.id, sessionMode);
+            setActiveQuestion(db, unitId, active);
+            observations.quizPublic = question.public;
+            observations.activeQuestion = active;
+          } else {
+            observations.quizComplete = true;
+          }
         }
       }
     }
@@ -683,6 +1101,13 @@ export async function runTurn(db, {
   }
   }
 
+  const structuredDisplay =
+    !harnessComposed &&
+    !isGeneral &&
+    (phase === 'plan' ||
+      phase === 'goal' ||
+      Boolean(observations.quizTopics) ||
+      Boolean(observations.quizTopicsCancelled));
   let composed;
   let streamed = false;
   if (harnessComposed) {
@@ -743,10 +1168,11 @@ export async function runTurn(db, {
       citations: [],
       tone,
     };
-    composed = onDelta
-      ? await composeAnswerStream(composeArgs, onDelta)
-      : await composeAnswer(composeArgs);
-    streamed = Boolean(onDelta);
+    composed =
+      onDelta && !structuredDisplay
+        ? await composeAnswerStream(composeArgs, onDelta)
+        : await composeAnswer(composeArgs);
+    streamed = Boolean(onDelta) && !structuredDisplay;
   }
   if (!harnessComposed && observations.retrieval?.warnings?.length) {
     composed.warnings = [
@@ -766,7 +1192,7 @@ export async function runTurn(db, {
       composed.citations = observations.retrieval.citations ?? [];
     }
   }
-  if (onDelta && !streamed && composed.answer) {
+  if (onDelta && !streamed && composed.answer && !structuredDisplay) {
     for (const chunk of chunkForStreaming(composed.answer)) {
       onDelta(chunk);
       await new Promise((resolve) => setTimeout(resolve, 8));
@@ -815,6 +1241,10 @@ export async function runTurn(db, {
     agentAction = kind === 'check' ? 'check' : kind === 'chat' ? 'chat' : 'teach';
   } else if (observations.quizError) {
     agentAction = 'error';
+  } else if (observations.quizTopics) {
+    agentAction = 'quiz_topics';
+  } else if (observations.quizTopicsCancelled) {
+    agentAction = 'quiz_topics_cancelled';
   } else if (observations.quizAttempt) {
     agentBand = observations.quizAttempt.band;
     agentRawScore = observations.quizAttempt.score;
@@ -861,7 +1291,9 @@ export async function runTurn(db, {
   } else if (phase === 'explain') {
     agentAction = 'teach';
   } else if (phase === 'plan') {
-    agentAction = 'plan';
+    agentAction = observations.planError ? 'error' : 'plan';
+  } else if (phase === 'goal') {
+    agentAction = observations.goalError ? 'error' : 'goal';
   }
 
   const pendingPlanChange = observations.planChange
@@ -917,6 +1349,8 @@ export async function runTurn(db, {
       conversation: ctx.memory.conversation,
       profile: ctx.memory.profile,
     },
+    goal: ctx.goal ?? null,
+    pending_quiz_topics: publicPendingTopics(getPendingQuizTopics(db, unit.id)),
     plan: observations.plan?.items ?? ctx.plan,
     budget: { max_steps: 3, steps: trace.steps.length, elapsed_ms: elapsed },
   };

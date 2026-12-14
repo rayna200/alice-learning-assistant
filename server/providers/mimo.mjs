@@ -293,16 +293,69 @@ export async function mimoGeneralCompose({ userText, history = [], tone = 'norma
   };
 }
 
-export async function mimoGenerateQuiz({ system, user, timeoutMs = 60000 }) {
-  const model = process.env.MIMO_CHAT_MODEL_STRONG || 'mimo-v2.6-pro';
+export async function mimoGenerateQuiz({
+  system,
+  user,
+  timeoutMs = 60000,
+  model = null,
+  maxCompletionTokens = 5000,
+}) {
+  const selectedModel = model || process.env.MIMO_CHAT_MODEL_STRONG || 'mimo-v2.6-pro';
+  const result = await mimoChat({
+    model: selectedModel,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    maxCompletionTokens,
+    temperature: 0.3,
+    timeoutMs,
+    responseFormat: { type: 'json_object' },
+  });
+  return {
+    text: result.text,
+    model: result.model,
+    usage: result.usage,
+    latency_ms: result.latency_ms,
+  };
+}
+
+export async function mimoGeneratePlan({
+  system,
+  user,
+  timeoutMs = 30000,
+  maxCompletionTokens = 2200,
+}) {
+  const model = process.env.MIMO_CHAT_MODEL_FAST || 'mimo-v2.6-flash';
   const result = await mimoChat({
     model,
     messages: [
       { role: 'system', content: system },
       { role: 'user', content: user },
     ],
-    maxCompletionTokens: 5000,
-    temperature: 0.3,
+    maxCompletionTokens,
+    temperature: 0.4,
+    timeoutMs,
+    responseFormat: { type: 'json_object' },
+  });
+  return {
+    text: result.text,
+    model: result.model,
+    usage: result.usage,
+    latency_ms: result.latency_ms,
+  };
+}
+
+export async function mimoGenerateQuizTopics({ system, user, timeoutMs = 30000 }) {
+  const model = process.env.MIMO_CHAT_MODEL_FAST || 'mimo-v2.6-flash';
+  const result = await mimoChat({
+    model,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    maxCompletionTokens: 1200,
+    temperature: 0.4,
     timeoutMs,
     responseFormat: { type: 'json_object' },
   });
