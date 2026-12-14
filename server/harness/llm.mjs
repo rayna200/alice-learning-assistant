@@ -22,7 +22,14 @@ export function harnessModelAvailable(config) {
   return Boolean(config.apiKey && config.model);
 }
 
-export async function harnessChat({ messages, tools = null, config, forceFinal = false, timeoutMs = null }) {
+export async function harnessChat({
+  messages,
+  tools = null,
+  config,
+  forceFinal = false,
+  timeoutMs = null,
+  responseFormat = null,
+}) {
   if (!harnessModelAvailable(config)) {
     throw new Error('HARNESS_UNAVAILABLE: MIMO_API_KEY missing');
   }
@@ -34,6 +41,7 @@ export async function harnessChat({ messages, tools = null, config, forceFinal =
     max_tokens: forceFinal ? 900 : 700,
     thinking: { type: 'disabled' },
   };
+  if (responseFormat) body.response_format = responseFormat;
   if (tools && tools.length > 0 && !forceFinal) {
     body.tools = tools;
     body.tool_choice = 'auto';

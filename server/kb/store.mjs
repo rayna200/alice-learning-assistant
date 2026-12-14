@@ -46,7 +46,14 @@ export function listMaterials(db) {
               col.source_folder AS collection_source_folder,
               r.id AS ingest_run_id, r.status AS ingest_status, r.stage AS ingest_stage,
               r.progress_json AS ingest_progress_json,
-              r.error_code AS ingest_error_code, r.error_message AS ingest_error_message
+              r.error_code AS ingest_error_code, r.error_message AS ingest_error_message,
+              (SELECT dv.version_no FROM document_versions dv
+               WHERE dv.material_id = m.id AND dv.is_current = 1 LIMIT 1) AS version_no,
+              (SELECT COUNT(*) FROM chunks c
+               JOIN sections s ON s.id = c.section_id
+               JOIN chapters ch ON ch.id = s.chapter_id
+               JOIN document_versions dv ON dv.id = ch.document_version_id
+               WHERE ch.material_id = m.id AND dv.is_current = 1) AS chunk_count
        FROM materials m
        LEFT JOIN collections col ON col.id = m.collection_id
        LEFT JOIN ingest_runs r ON r.id = (

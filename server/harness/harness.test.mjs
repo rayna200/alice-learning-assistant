@@ -19,6 +19,7 @@ import { readSection } from '../kb/retrieval.mjs';
 import { getHarnessConfig } from './config.mjs';
 import { buildWorkcard } from './workcard.mjs';
 import { runHarnessTurn } from './loop.mjs';
+import { STRICT_MATERIAL_MESSAGE } from '../general.mjs';
 import { executeTool, toolCallKey, updateContextFromSearch, validateToolCall } from './tools.mjs';
 
 const MATERIAL_MD = `# RAG 与知识库
@@ -305,8 +306,8 @@ test('tool validation rejects bad args and sections outside search context', () 
   );
 });
 
-test('harness loop calls search once, returns final JSON and builds citations', async () => {
-  const { db, provider, unitId, turnId, ctx } = await createHarnessFixture();
+test('program-first harness retrieves once, calls model once and builds citations', async () => {
+  const { db, provider, turnId, ctx } = await createHarnessFixture();
   const config = {
     ...getHarnessConfig({ MIMO_API_KEY: 'test', HARNESS_MODE: 'on' }),
     maxToolCalls: 3,
@@ -316,25 +317,18 @@ test('harness loop calls search once, returns final JSON and builds citations', 
     readTimeoutMs: 2000,
   };
   let calls = 0;
-  const chatFn = async ({ messages, forceFinal }) => {
+  const chatFn = async ({ tools }) => {
     calls += 1;
-    if (forceFinal || calls > 1) {
-      return { message: finalFromToolMessages(messages), usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }, model: 'fake', latency_ms: 1 };
-    }
+    assert.equal(tools, null);
     return {
       message: {
         role: 'assistant',
-        content: null,
-        tool_calls: [
-          {
-            id: 'call_1',
-            type: 'function',
-            function: {
-              name: 'search_materials',
-              arguments: JSON.stringify({ query: 'RAG 检索片段' }),
-            },
-          },
-        ],
+        content: JSON.stringify({
+          answer: 'RAG 先检索片段，再基于片段回答。',
+          used_hit_indexes: [1],
+          coverage_ack: 'full',
+          refused: false,
+        }),
       },
       usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
       model: 'fake',
@@ -365,8 +359,9 @@ test('harness loop calls search once, returns final JSON and builds citations', 
     chatFn,
   });
 
+  assert.equal(calls, 1);
   assert.equal(result.harness.tool_calls, 1);
-  assert.equal(result.harness.rounds, 2);
+  assert.equal(result.harness.rounds, 1);
   assert.ok(result.citations.length > 0);
   assert.match(result.answer, /RAG/);
   assert.equal(trace.steps[0].tool, 'search_materials');
@@ -374,37 +369,21 @@ test('harness loop calls search once, returns final JSON and builds citations', 
   db.close();
 });
 
-test('harness stops at tool budget and finalizes from existing results', async () => {
+test('program-first harness falls back when model JSON is invalid', async () => {
   const { db, provider, turnId, ctx } = await createHarnessFixture();
   const config = {
     ...getHarnessConfig({ MIMO_API_KEY: 'test', HARNESS_MODE: 'on' }),
     maxToolCalls: 2,
-    maxModelRounds: 2,
+    maxModelRounds: 3,
     turnDeadlineMs: 10000,
     searchTimeoutMs: 5000,
     readTimeoutMs: 2000,
   };
   let calls = 0;
-  const chatFn = async ({ messages, forceFinal }) => {
+  const chatFn = async () => {
     calls += 1;
-    if (forceFinal) {
-      return { message: finalFromToolMessages(messages), usage: null, model: 'fake', latency_ms: 1 };
-    }
     return {
-      message: {
-        role: 'assistant',
-        content: null,
-        tool_calls: [
-          {
-            id: `call_${calls}`,
-            type: 'function',
-            function: {
-              name: 'search_materials',
-              arguments: JSON.stringify({ query: 'RAG 检索片段' }),
-            },
-          },
-        ],
-      },
+      message: { role: 'assistant', content: '这不是 JSON' },
       usage: null,
       model: 'fake',
       latency_ms: 1,
@@ -434,10 +413,11 @@ test('harness stops at tool budget and finalizes from existing results', async (
     chatFn,
   });
 
-  assert.equal(result.harness.tool_calls, 2);
-  assert.equal(result.harness.stop_reason, 'budget_exhausted');
-  assert.ok(result.harness.finalization_calls >= 1);
-  assert.ok(trace.steps.some((step) => step.status === 'duplicate'));
+  assert.equal(calls, 2);
+  assert.equal(result.harness.tool_calls, 1);
+  assert.ok(result.answer.length > 0);
+  assert.ok(result.warnings.includes('HARNESS_JSON_REPAIR_FAILED'));
+  assert.ok(result.citations.length > 0);
   db.close();
 });
 
@@ -502,6 +482,139 @@ test('harness turns tool timeout into a model-visible error and fails closed', a
   assert.equal(trace.steps[0].tool, 'search_materials');
   assert.equal(trace.steps[0].status, 'timeout');
   assert.ok(result.warnings.includes('NO_RETRIEVAL'));
-  assert.match(result.answer, /没讲/);
+  assert.match(result.answer, /^材料里没讲，我用通用知识说：/);
+  db.close();
+});
+
+test('strict material mode explains the mode instead of using general fallback', async () => {
+  const { db, provider, turnId, ctx } = await createHarnessFixture();
+  const hangingProvider = {
+    ...provider,
+    async embedOne() {
+      return new Promise(() => {});
+    },
+  };
+  const config = {
+    ...getHarnessConfig({ MIMO_API_KEY: 'test', HARNESS_MODE: 'on' }),
+    maxToolCalls: 2,
+    maxModelRounds: 2,
+    turnDeadlineMs: 5000,
+    searchTimeoutMs: 5,
+    readTimeoutMs: 5,
+  };
+  let calls = 0;
+  let generalCalls = 0;
+  const chatFn = async ({ messages, forceFinal }) => {
+    calls += 1;
+    if (String(messages?.[0]?.content ?? '').includes('一般知识问答')) generalCalls += 1;
+    if (forceFinal || calls > 1) {
+      return { message: finalFromToolMessages(messages), usage: null, model: 'fake', latency_ms: 1 };
+    }
+    return {
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_strict',
+            type: 'function',
+            function: { name: 'search_materials', arguments: JSON.stringify({ query: 'RAG 检索' }) },
+          },
+        ],
+      },
+      usage: null,
+      model: 'fake',
+      latency_ms: 1,
+    };
+  };
+  const trace = { phase: 'explain', preface: '', steps: [], events: [], elapsed_ms: 0 };
+  const result = await runHarnessTurn({
+    db,
+    turnId,
+    unit: ctx.unit,
+    conversation: ctx.conversation,
+    ctx,
+    userText: 'RAG 怎么检索？',
+    phase: 'explain',
+    routed: { phase: 'explain', needsKnowledge: true, reason: 'test', scope: 'material' },
+    sessionMode: 'explain',
+    embeddingProvider: hangingProvider,
+    retrievalConfig: { tFull: 0, tPartial: 0, minTermCoverage: 0, minZeroTermCoverage: 0 },
+    reranker: null,
+    trace,
+    config,
+    chatFn,
+    strictMaterial: true,
+  });
+
+  assert.equal(result.answer, STRICT_MATERIAL_MESSAGE);
+  assert.ok(result.warnings.includes('STRICT_MATERIAL'));
+  assert.equal(generalCalls, 0);
+  db.close();
+});
+
+test('partial retrieval with model ack zero falls back to general knowledge', async () => {
+  const { db, provider, turnId, ctx } = await createHarnessFixture();
+  const config = {
+    ...getHarnessConfig({ MIMO_API_KEY: 'test', HARNESS_MODE: 'on' }),
+    maxToolCalls: 3,
+    maxModelRounds: 3,
+    turnDeadlineMs: 10000,
+    searchTimeoutMs: 5000,
+    readTimeoutMs: 2000,
+  };
+  const chatFn = async ({ messages }) => {
+    if (String(messages?.[0]?.content ?? '').includes('一般知识问答')) {
+      return {
+        message: { role: 'assistant', content: 'RAG 先检索材料片段，再基于片段回答。' },
+        usage: null,
+        model: 'fake',
+        latency_ms: 1,
+      };
+    }
+    return {
+      message: {
+        role: 'assistant',
+        content: JSON.stringify({
+          answer: '材料里没有讲。',
+          used_hit_indexes: [1],
+          coverage_ack: 'zero',
+          refused: false,
+        }),
+      },
+      usage: null,
+      model: 'fake',
+      latency_ms: 1,
+    };
+  };
+  const trace = { phase: 'explain', preface: '', steps: [], events: [], elapsed_ms: 0 };
+  const result = await runHarnessTurn({
+    db,
+    turnId,
+    unit: ctx.unit,
+    conversation: ctx.conversation,
+    ctx,
+    userText: 'RAG 怎么检索？',
+    phase: 'explain',
+    routed: { phase: 'explain', needsKnowledge: true, reason: 'test', scope: 'material' },
+    sessionMode: 'explain',
+    embeddingProvider: provider,
+    retrievalConfig: {
+      tFull: 2,
+      tPartial: 0.0001,
+      minTermCoverage: 0,
+      minZeroTermCoverage: 0,
+    },
+    reranker: null,
+    trace,
+    config,
+    chatFn,
+  });
+
+  assert.equal(result.harness.retrieval_sufficiency, 'partial');
+  assert.match(result.answer, /^材料里没讲，我用通用知识说：/);
+  assert.match(result.answer, /检索/);
+  assert.ok(result.warnings.includes('GENERAL_FALLBACK'));
+  assert.equal(result.citations.length, 0);
   db.close();
 });

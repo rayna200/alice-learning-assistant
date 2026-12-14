@@ -5,8 +5,25 @@ import { VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
 
 type ExpressionName = 'neutral' | 'question' | 'happy';
 
+type PresenceState = 'idle' | 'thinking' | 'happy' | 'wrong';
+
+type TurnPlanLike = {
+  affect?: string;
+  expression?: Record<string, number>;
+  motion?: { name?: string; intensity?: number; duration_ms?: number } | null;
+};
+
+const PRESENCE_WEIGHTS: Record<PresenceState, Record<string, number>> = {
+  idle: { neutral: 1 },
+  thinking: { surprised: 0.55, sad: 0.12, relaxed: 0.1 },
+  happy: { happy: 0.65, relaxed: 0.2 },
+  wrong: { surprised: 0.45, sad: 0.25, relaxed: 0.05 },
+};
+
 type SpeechItem = {
   sentence: string;
+  assistantId?: string;
+  kind?: string;
   controller: AbortController;
   chunks: Float32Array[];
   done: boolean;
@@ -125,6 +142,14 @@ export default function AliceViewer() {
   const mountRef = useRef<HTMLDivElement>(null);
   const vrmRef = useRef<VRM | null>(null);
   const expressionRef = useRef<ExpressionName>('neutral');
+  const presenceRef = useRef<PresenceState>('idle');
+  const motionRef = useRef<{
+    name: string;
+    intensity: number;
+    durationMs: number;
+    startedAt: number;
+  } | null>(null);
+  const presenceTimerRef = useRef<number | null>(null);
   const speakingRef = useRef(false);
   const mouthRef = useRef(0);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -251,10 +276,26 @@ export default function AliceViewer() {
         if (hips) hips.rotation.z = 0.02 + Math.sin(t * 0.55) * 0.012;
         if (leftUpperArm) leftUpperArm.rotation.x = 0.12 + Math.sin(t * 0.9) * 0.02;
         if (rightUpperArm) rightUpperArm.rotation.x = 0.18 + Math.sin(t * 0.9 + 0.3) * 0.02;
-        if (head) {
-          head.rotation.x = speakingRef.current ? Math.sin(t * 7) * 0.012 : 0;
-          head.rotation.z = 0.02 + (expressionRef.current === 'question' ? 0.12 : 0) + Math.sin(t * 0.4) * 0.02;
+        const presence = presenceRef.current;
+        const heldTilt = presence === 'thinking' ? 0.16 : presence === 'wrong' ? 0.2 : 0;
+        let headX = speakingRef.current ? Math.sin(t * 7) * 0.012 : 0;
+        let headZ = 0.02 + heldTilt + Math.sin(t * 0.4) * 0.02;
+        const activeMotion = motionRef.current;
+        if (activeMotion) {
+          const elapsed = (performance.now() - activeMotion.startedAt) / 1000;
+          const duration = Math.max(0.1, activeMotion.durationMs / 1000);
+          const progress = Math.min(1, elapsed / duration);
+          const ease = Math.sin(progress * Math.PI);
+          if (activeMotion.name === 'nod') headX += ease * 0.18 * activeMotion.intensity;
+          else if (activeMotion.name === 'tilt_head') headZ += ease * 0.16 * activeMotion.intensity;
+          if (progress >= 1) motionRef.current = null;
         }
+        if (head) {
+          head.rotation.x = headX;
+          head.rotation.z = headZ;
+        }
+        const neck = vrm.humanoid?.getNormalizedBoneNode('neck');
+        if (neck) neck.rotation.z = 0.01 + heldTilt * 0.35;
 
         blinkCountdown -= delta;
         if (blinkCountdown <= 0 && blinkRemaining <= 0) {
@@ -332,8 +373,13 @@ export default function AliceViewer() {
       return parts;
     };
 
-    const createSpeechItem = (sentence: string): SpeechItem => ({
+    const createSpeechItem = (
+      sentence: string,
+      meta: { assistantId?: string; kind?: string } = {},
+    ): SpeechItem => ({
       sentence,
+      assistantId: meta.assistantId,
+      kind: meta.kind,
       controller: new AbortController(),
       chunks: [],
       done: false,
@@ -517,6 +563,15 @@ export default function AliceViewer() {
           scheduled = true;
           speakingRef.current = true;
           setStatus('爱丽丝正在说…');
+          window.dispatchEvent(
+            new CustomEvent('alice:sentence-start', {
+              detail: {
+                assistantId: item.assistantId,
+                sentence: item.sentence,
+                kind: item.kind,
+              },
+            }),
+          );
           tick();
         }
       }
@@ -543,9 +598,25 @@ export default function AliceViewer() {
       }
     };
 
-    const playBrowserSpeech = (sentence: string, generation: number) =>
+    const dispatchSentenceStart = (item: SpeechItem) => {
+      window.dispatchEvent(
+        new CustomEvent('alice:sentence-start', {
+          detail: {
+            assistantId: item.assistantId,
+            sentence: item.sentence,
+            kind: item.kind,
+          },
+        }),
+      );
+    };
+
+    const dispatchSpeechEnd = () => {
+      if (!disposed) window.dispatchEvent(new CustomEvent('alice:speech-end'));
+    };
+
+    const playBrowserSpeech = (item: SpeechItem, generation: number) =>
       new Promise<void>((resolve) => {
-        const utterance = new SpeechSynthesisUtterance(sentence);
+        const utterance = new SpeechSynthesisUtterance(item.sentence);
         utterance.lang = 'zh-CN';
         utterance.rate = 1;
         const started = performance.now();
@@ -565,6 +636,7 @@ export default function AliceViewer() {
         setStatus('爱丽丝正在说…');
         window.speechSynthesis.cancel();
         window.speechSynthesis.speak(utterance);
+        dispatchSentenceStart(item);
         fakeMouth();
       });
 
@@ -575,7 +647,7 @@ export default function AliceViewer() {
       } catch (error) {
         if (disposed || generation !== speechGenerationRef.current || item.controller.signal.aborted) return;
         console.error('TTS stream failed; falling back to browser speech', error);
-        await playBrowserSpeech(item.sentence, generation);
+        await playBrowserSpeech(item, generation);
       }
     };
 
@@ -587,6 +659,7 @@ export default function AliceViewer() {
         speakingRef.current = false;
         mouthRef.current = 0;
         if (!disposed) setStatus('爱丽丝在这儿');
+        dispatchSpeechEnd();
         return;
       }
       speechPlayingRef.current = true;
@@ -601,13 +674,17 @@ export default function AliceViewer() {
         speakingRef.current = false;
         mouthRef.current = 0;
         setStatus('爱丽丝在这儿');
+        dispatchSpeechEnd();
       }
     };
 
-    const enqueueSpeech = (text: string) => {
+    const enqueueSpeech = (
+      text: string,
+      meta: { assistantId?: string; kind?: string } = {},
+    ) => {
       if (!text.trim() || disposed) return;
       for (const sentence of splitSentences(text)) {
-        speechQueueRef.current.push(createSpeechItem(sentence));
+        speechQueueRef.current.push(createSpeechItem(sentence, meta));
       }
       pumpPrefetch();
       if (!speechPlayingRef.current) void playNext();
@@ -628,14 +705,16 @@ export default function AliceViewer() {
 
     const onReset = () => resetSpeech();
     const onSentence = (event: Event) => {
-      const detail = (event as CustomEvent<{ text?: string }>).detail;
-      if (detail?.text) enqueueSpeech(detail.text);
+      const detail = (event as CustomEvent<{ text?: string; assistantId?: string; kind?: string }>).detail;
+      if (detail?.text) {
+        enqueueSpeech(detail.text, { assistantId: detail.assistantId, kind: detail.kind });
+      }
     };
     const onSpeak = (event: Event) => {
-      const detail = (event as CustomEvent<{ text?: string }>).detail;
+      const detail = (event as CustomEvent<{ text?: string; assistantId?: string; kind?: string }>).detail;
       if (detail?.text) {
         resetSpeech();
-        enqueueSpeech(detail.text);
+        enqueueSpeech(detail.text, { assistantId: detail.assistantId, kind: detail.kind });
       }
     };
     window.addEventListener('alice:speak-reset', onReset);
@@ -791,18 +870,126 @@ export default function AliceViewer() {
     }
   };
 
-  const applyExpression = (name: ExpressionName) => {
+  const clearPresenceTimer = () => {
+    if (presenceTimerRef.current !== null) {
+      window.clearTimeout(presenceTimerRef.current);
+      presenceTimerRef.current = null;
+    }
+  };
+
+  const applyExpressionWeights = (weights: Record<string, number>) => {
     const vrm = vrmRef.current;
     if (!vrm?.expressionManager) return;
     for (const key of ['neutral', 'happy', 'angry', 'sad', 'relaxed', 'surprised']) {
       vrm.expressionManager.setValue(key, 0);
     }
-    for (const [key, value] of Object.entries(EXPRESSION_WEIGHTS[name])) {
+    for (const [key, value] of Object.entries(weights)) {
       vrm.expressionManager.setValue(key, value);
     }
+  };
+
+  const applyPresenceState = (
+    state: PresenceState,
+    options: {
+      weights?: Record<string, number>;
+      motion?: { name?: string; intensity?: number; duration_ms?: number } | null;
+      holdMs?: number;
+    } = {},
+  ) => {
+    clearPresenceTimer();
+    presenceRef.current = state;
+    applyExpressionWeights(options.weights ?? PRESENCE_WEIGHTS[state]);
+    if (state === 'happy') {
+      const motion = options.motion ?? { name: 'nod', intensity: 1, duration_ms: 900 };
+      if (motion?.name) {
+        motionRef.current = {
+          name: motion.name,
+          intensity: Number(motion.intensity ?? 1),
+          durationMs: Number(motion.duration_ms ?? 900),
+          startedAt: performance.now(),
+        };
+      }
+      setExpression('happy');
+      presenceTimerRef.current = window.setTimeout(() => {
+        if (presenceRef.current === 'happy') applyPresenceState('idle');
+      }, options.holdMs ?? 2600);
+    } else if (state === 'wrong') {
+      const motion = options.motion ?? { name: 'tilt_head', intensity: 0.6, duration_ms: 900 };
+      if (motion?.name) {
+        motionRef.current = {
+          name: motion.name,
+          intensity: Number(motion.intensity ?? 0.6),
+          durationMs: Number(motion.duration_ms ?? 900),
+          startedAt: performance.now(),
+        };
+      }
+      setExpression('question');
+      presenceTimerRef.current = window.setTimeout(() => {
+        if (presenceRef.current === 'wrong') applyPresenceState('idle');
+      }, options.holdMs ?? 2600);
+    } else if (state === 'thinking') {
+      motionRef.current = null;
+      setExpression('question');
+    } else {
+      motionRef.current = null;
+      setExpression('neutral');
+    }
+  };
+
+  const applyTurnPlan = (plan?: TurnPlanLike | null) => {
+    if (!plan) {
+      applyPresenceState('idle');
+      return;
+    }
+    const motionName = plan.motion?.name;
+    const state: PresenceState =
+      motionName === 'nod' || plan.affect === 'happy'
+        ? 'happy'
+        : motionName === 'tilt_head'
+          ? 'wrong'
+          : 'idle';
+    if (state === 'idle') {
+      applyPresenceState('idle');
+      return;
+    }
+    applyPresenceState(state, {
+      weights:
+        plan.expression && Object.keys(plan.expression).length > 0
+          ? plan.expression
+          : undefined,
+      motion: plan.motion ?? undefined,
+    });
+  };
+
+  const applyExpression = (name: ExpressionName) => {
+    clearPresenceTimer();
+    presenceRef.current =
+      name === 'happy' ? 'happy' : name === 'question' ? 'thinking' : 'idle';
+    motionRef.current = null;
+    applyExpressionWeights(EXPRESSION_WEIGHTS[name]);
     expressionRef.current = name;
     setExpression(name);
   };
+
+  useEffect(() => {
+    const onPresence = (event: Event) => {
+      const state = (event as CustomEvent<{ state?: string }>).detail?.state;
+      if (state === 'idle' || state === 'thinking' || state === 'happy' || state === 'wrong') {
+        applyPresenceState(state);
+      }
+    };
+    const onTurnPlan = (event: Event) => {
+      const plan = (event as CustomEvent<{ plan?: TurnPlanLike }>).detail?.plan;
+      applyTurnPlan(plan);
+    };
+    window.addEventListener('alice:presence', onPresence);
+    window.addEventListener('alice:turn-plan', onTurnPlan);
+    return () => {
+      window.removeEventListener('alice:presence', onPresence);
+      window.removeEventListener('alice:turn-plan', onTurnPlan);
+      clearPresenceTimer();
+    };
+  }, []);
 
   return (
     <div className="stage" ref={mountRef}>

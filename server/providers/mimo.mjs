@@ -1,4 +1,5 @@
 import { affectFor } from '../mock-llm.mjs';
+import { personaPrompt } from '../persona.mjs';
 
 const BASE = (process.env.MIMO_BASE_URL || 'https://api.xiaomimimo.com/v1').replace(/\/$/, '');
 const KEY = process.env.MIMO_API_KEY;
@@ -140,7 +141,7 @@ function citationsFrom(observations) {
   return [...materials, ...web];
 }
 
-function buildMimoMessages({ phase, mode, userText, observations, memory, plan, history }) {
+function buildMimoMessages({ phase, mode, userText, observations, memory, plan, history, tone = 'normal' }) {
   const materials = (observations.materials ?? []).slice(0, 3).map((hit) => ({
     title: hit.material_title,
     chapter: hit.chapter,
@@ -167,7 +168,7 @@ function buildMimoMessages({ phase, mode, userText, observations, memory, plan, 
 
   const coverage = observations.retrieval?.coverage ?? 'unknown';
   const system = [
-    '你是爱丽丝，一位二次元风格的中文 AI 学习搭子。',
+    personaPrompt(tone),
     '用中文回答，标准是“12 岁的表弟能听懂”：先给结论，再给一个例子或类比；不要堆砌术语。',
     '只能依据下面给出的材料/联网/记忆/计划来回答。',
     '如果材料为空、联网为空，就说“这份材料里没讲”，并给出下一步建议；不要编造材料内容。',
@@ -246,6 +247,50 @@ export async function mimoComposeStream(args) {
   const text = result.text.trim();
   if (!text) throw new Error('MiMo returned empty text');
   return buildMimoResult(args, result, text);
+}
+
+export async function mimoGeneralCompose({ userText, history = [], tone = 'normal' }) {
+  const messages = [
+    {
+      role: 'system',
+      content: [
+        personaPrompt(tone),
+        '本步骤是一般知识问答：不使用用户材料，不用工具。',
+        '用中文直接回答，先给结论，再给一两句解释；总长度 1-4 句。',
+        '不要写“通用知识”前缀，界面会统一标注。',
+        '不要声称来自材料，不要提 chunk、工具或内部字段。',
+        '不确定就直说不知道，不要编造细节。',
+      ].join('\n'),
+    },
+    ...(history ?? []).flatMap((turn) => {
+      const result = [];
+      if (turn.user_text) result.push({ role: 'user', content: String(turn.user_text).slice(0, 1200) });
+      if (turn.assistant_text) {
+        result.push({ role: 'assistant', content: String(turn.assistant_text).slice(0, 1200) });
+      }
+      return result;
+    }),
+    { role: 'user', content: userText },
+  ];
+  const model = process.env.MIMO_CHAT_MODEL_FAST || 'mimo-v2.6-flash';
+  const result = await mimoChat({
+    model,
+    messages,
+    maxCompletionTokens: 500,
+    temperature: 0.4,
+  });
+  const text = result.text.trim();
+  if (!text) throw new Error('MiMo returned empty text');
+  return {
+    answer: text,
+    llm: {
+      mode: 'mimo',
+      model: result.model,
+      usage: result.usage,
+      latency_ms: result.latency_ms,
+      general: true,
+    },
+  };
 }
 
 export async function mimoGenerateQuiz({ system, user, timeoutMs = 60000 }) {

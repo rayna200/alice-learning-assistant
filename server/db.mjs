@@ -8,6 +8,14 @@ const DEFAULT_DB = resolve('data/agent-skeleton.db');
 
 export const SESSION_MODES = ['explain', 'quiz', 'interview', 'review'];
 
+export const DEFAULT_PREFERENCES = {
+  explanation_style: '先例子后定义',
+  pace: '慢一点',
+  language: '中文',
+  tone: 'normal',
+  strict_material: false,
+};
+
 export function normalizeMode(mode) {
   return SESSION_MODES.includes(mode) ? mode : 'explain';
 }
@@ -119,6 +127,16 @@ CREATE TABLE IF NOT EXISTS plan_change_requests (
   status TEXT NOT NULL DEFAULT 'pending',
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key TEXT PRIMARY KEY,
+  unit_id TEXT NOT NULL,
+  turn_id TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  result_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS quiz_sessions (
   id TEXT PRIMARY KEY,
   unit_id TEXT NOT NULL REFERENCES learning_units(id),
@@ -224,11 +242,7 @@ function seedProfile(db) {
       `INSERT INTO learner_profile (id, preferences_json, weak_points_json, history_summary, updated_at)
        VALUES (1, ?, ?, ?, ?)`,
     ).run(
-      JSON.stringify({
-        explanation_style: '先例子后定义',
-        pace: '慢一点',
-        language: '中文',
-      }),
+      JSON.stringify(DEFAULT_PREFERENCES),
       JSON.stringify(weakPoints),
       history,
       now(),
@@ -412,6 +426,20 @@ export function getUnitContext(db, unitId) {
   };
 }
 
+export function getPreferences(db) {
+  const row = db.prepare('SELECT preferences_json FROM learner_profile WHERE id = 1').get();
+  return { ...DEFAULT_PREFERENCES, ...safeJson(row?.preferences_json, {}) };
+}
+
+export function updatePreferences(db, patch = {}) {
+  const next = { ...getPreferences(db), ...patch };
+  db.prepare('UPDATE learner_profile SET preferences_json = ?, updated_at = ? WHERE id = 1').run(
+    JSON.stringify(next),
+    now(),
+  );
+  return next;
+}
+
 export function getMemory(db, scope, scopeId) {
   const row = db
     .prepare('SELECT * FROM memory_summaries WHERE scope = ? AND scope_id = ?')
@@ -561,6 +589,31 @@ export function rejectPlanChange(db, requestId) {
   if (!request) return null;
   db.prepare("UPDATE plan_change_requests SET status = 'rejected' WHERE id = ?").run(requestId);
   return { ...request, status: 'rejected' };
+}
+
+export function getIdempotency(db, key) {
+  return db.prepare('SELECT * FROM idempotency_keys WHERE key = ?').get(key);
+}
+
+export function beginIdempotency(db, { key, unitId }) {
+  const ts = now();
+  db.prepare(
+    `INSERT OR IGNORE INTO idempotency_keys (key, unit_id, status, created_at, updated_at)
+     VALUES (?, ?, 'pending', ?, ?)`,
+  ).run(key, unitId, ts, ts);
+  return getIdempotency(db, key);
+}
+
+export function completeIdempotency(db, { key, turnId, result }) {
+  db.prepare(
+    `UPDATE idempotency_keys
+     SET status = 'done', turn_id = ?, result_json = ?, updated_at = ?
+     WHERE key = ?`,
+  ).run(turnId, JSON.stringify(result), now(), key);
+}
+
+export function failIdempotency(db, key) {
+  db.prepare('DELETE FROM idempotency_keys WHERE key = ?').run(key);
 }
 
 export function listPlanRequests(db, conversationId) {

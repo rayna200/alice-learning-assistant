@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createConversation, createUnit, openDb } from '../db.mjs';
+import { createConversation, createUnit, openDb, updatePreferences } from '../db.mjs';
 import {
   createUploadedMaterial,
   listMaterials,
@@ -307,6 +307,80 @@ test('route marks how/process questions as knowledge questions', () => {
   assert.equal(greeting.needsKnowledge, false);
 });
 
+test('route separates general knowledge, material questions, and casual chat', () => {
+  const general = route('中国是几几年建立的？');
+  assert.equal(general.phase, 'explain');
+  assert.equal(general.scope, 'general');
+  assert.equal(general.needsKnowledge, true);
+
+  const material = route('什么是 RAG？');
+  assert.equal(material.phase, 'explain');
+  assert.equal(material.scope, 'material');
+
+  const whyGeneral = route('为什么天空是蓝色的？');
+  assert.equal(whyGeneral.scope, 'general');
+  const whyMaterial = route('为什么 chunk 太大会有问题？');
+  assert.equal(whyMaterial.scope, 'material');
+  for (const question of [
+    '什么是父子索引？',
+    '什么是 Outbox 模式？',
+    '什么是幂等性？',
+    '怎么做断点恢复？',
+    '什么是 TurnPlan？',
+  ]) {
+    assert.equal(route(question).scope, 'material', question);
+  }
+
+  const casual = route('今天好累');
+  assert.equal(casual.phase, 'chat');
+
+  const plan = route('帮我制定学习计划');
+  assert.equal(plan.phase, 'plan');
+});
+
+test('general knowledge question skips retrieval and is labeled', async () => {
+  const previousHarness = process.env.HARNESS_MODE;
+  const previousLlm = process.env.LLM_MODE;
+  delete process.env.HARNESS_MODE;
+  delete process.env.LLM_MODE;
+  const db = openDb(':memory:');
+  try {
+    const conversationId = createConversation(db, { title: '通识问答' });
+    const unitId = createUnit(db, { conversationId, nodeId: 'context-and-rag' });
+    const result = await runTurn(db, { unitId, userText: '中国是几几年建立的？' });
+    assert.equal(result.phase, 'explain');
+    assert.equal(result.scope, 'general');
+    assert.match(result.answer, /^通用知识：/);
+    assert.equal(result.citations.length, 0);
+    assert.ok(!result.trace.steps.some((step) => step.tool === 'search_materials'));
+  } finally {
+    db.close();
+    if (previousHarness === undefined) delete process.env.HARNESS_MODE;
+    else process.env.HARNESS_MODE = previousHarness;
+    if (previousLlm === undefined) delete process.env.LLM_MODE;
+    else process.env.LLM_MODE = previousLlm;
+  }
+});
+
+test('strict material mode explains the mode instead of using general knowledge', async () => {
+  const previousHarness = process.env.HARNESS_MODE;
+  delete process.env.HARNESS_MODE;
+  const db = openDb(':memory:');
+  try {
+    updatePreferences(db, { strict_material: true });
+    const conversationId = createConversation(db, { title: '严格材料模式' });
+    const unitId = createUnit(db, { conversationId, nodeId: 'context-and-rag' });
+    const result = await runTurn(db, { unitId, userText: '中国是几几年建立的？' });
+    assert.equal(result.scope, 'general');
+    assert.match(result.answer, /严格材料模式/);
+    assert.ok(!result.answer.startsWith('通用知识：'));
+  } finally {
+    db.close();
+    if (previousHarness === undefined) delete process.env.HARNESS_MODE;
+    else process.env.HARNESS_MODE = previousHarness;
+  }
+});
+
 test('agent explain uses SQLite retrieval and never calls search_web', async () => {
   const db = openDb(':memory:');
   const { target } = await seedIngested(db);
@@ -369,7 +443,7 @@ test('agent inherits the previous question for follow-up retrieval', async () =>
   assert.equal(result.retrieval.coverage, 'full');
 });
 
-test('agent explain zero says not covered and drops citations', async () => {
+test('agent explain zero falls back to general knowledge and drops citations', async () => {
   const db = openDb(':memory:');
   await seedIngested(db);
   const conversationId = createConversation(db, { title: 'zero测试' });
@@ -383,6 +457,7 @@ test('agent explain zero says not covered and drops citations', async () => {
   assert.equal(result.phase, 'explain');
   assert.equal(result.retrieval.coverage, 'zero');
   assert.equal(result.citations.length, 0);
-  assert.match(result.answer, /没讲/);
+  assert.match(result.answer, /^材料里没讲，我用通用知识说：/);
+  assert.ok(result.warnings.includes('GENERAL_FALLBACK'));
   assert.ok(!result.trace.steps.some((step) => step.tool === 'search_web'));
 });

@@ -23,6 +23,12 @@ import {
   SESSION_MODES,
   today,
   listConversations,
+  getPreferences,
+  updatePreferences,
+  getIdempotency,
+  beginIdempotency,
+  completeIdempotency,
+  failIdempotency,
 } from './db.mjs';
 import {
   createUploadedMaterial,
@@ -122,6 +128,34 @@ app.get('/api/health', async () => {
     },
     at: new Date().toISOString(),
   };
+});
+
+const TONE_VALUES = new Set(['familiar', 'normal', 'serious']);
+
+app.get('/api/settings', async () => ({ settings: getPreferences(db) }));
+
+app.patch('/api/settings', async (req, reply) => {
+  const body = req.body ?? {};
+  const patch = {};
+  if (body.tone !== undefined) {
+    if (!TONE_VALUES.has(body.tone)) {
+      return reply.code(400).send({
+        code: 'INVALID_TONE',
+        message: 'tone must be familiar, normal, or serious',
+      });
+    }
+    patch.tone = body.tone;
+  }
+  if (body.strict_material !== undefined) {
+    if (typeof body.strict_material !== 'boolean') {
+      return reply.code(400).send({
+        code: 'INVALID_STRICT_MATERIAL',
+        message: 'strict_material must be a boolean',
+      });
+    }
+    patch.strict_material = body.strict_material;
+  }
+  return { settings: updatePreferences(db, patch) };
 });
 
 app.get('/api/materials', async () => ({ materials: listMaterials(db) }));
@@ -580,10 +614,62 @@ app.post('/api/plan-change-requests/:id/reject', async (req, reply) => {
   return result;
 });
 
+const SSE_HEADERS = {
+  'content-type': 'text/event-stream; charset=utf-8',
+  'cache-control': 'no-cache, no-transform',
+  connection: 'keep-alive',
+  'x-accel-buffering': 'no',
+};
+
+function idempotencyKeyFrom(req) {
+  const value = req.headers['idempotency-key'];
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, 200) : null;
+}
+
+function replayStoredSse(reply, stored) {
+  reply.hijack();
+  reply.raw.writeHead(200, SSE_HEADERS);
+  const send = (event, data) => {
+    reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  send('start', {
+    type: 'start',
+    turn_id: stored.turn_id,
+    phase: stored.phase,
+    scope: stored.scope,
+    preface: stored.preface,
+    affect: stored.affect,
+    mode: stored.mode,
+  });
+  if (stored.answer) send('delta', { text: stored.answer });
+  send('done', stored);
+  reply.raw.end();
+}
+
 app.post('/api/units/:id/turns', async (req, reply) => {
   const { text } = req.body ?? {};
   if (typeof text !== 'string' || text.trim().length === 0) {
     return reply.code(400).send({ code: 'EMPTY_TEXT', message: 'text is required' });
+  }
+  const idempotencyKey = idempotencyKeyFrom(req);
+  if (idempotencyKey) {
+    const existing = getIdempotency(db, idempotencyKey);
+    if (existing?.status === 'done' && existing.result_json) {
+      try {
+        return JSON.parse(existing.result_json);
+      } catch {
+        // fall through and run again if the stored result is unreadable
+      }
+    }
+    if (existing) {
+      return reply.code(409).send({
+        code: 'TURN_IN_PROGRESS',
+        message: 'same idempotency key is already running',
+      });
+    }
+    beginIdempotency(db, { key: idempotencyKey, unitId: req.params.id });
   }
   try {
     const result = await runTurn(db, {
@@ -594,8 +680,16 @@ app.post('/api/units/:id/turns', async (req, reply) => {
       retrievalConfig,
       reranker,
     });
+    if (idempotencyKey) {
+      completeIdempotency(db, {
+        key: idempotencyKey,
+        turnId: result.turn_id,
+        result,
+      });
+    }
     return result;
   } catch (error) {
+    if (idempotencyKey) failIdempotency(db, idempotencyKey);
     req.log.error(error);
     return reply.code(400).send({
       code: 'TURN_FAILED',
@@ -610,13 +704,27 @@ app.post('/api/units/:id/turns/stream', async (req, reply) => {
     return reply.code(400).send({ code: 'EMPTY_TEXT', message: 'text is required' });
   }
 
+  const idempotencyKey = idempotencyKeyFrom(req);
+  if (idempotencyKey) {
+    const existing = getIdempotency(db, idempotencyKey);
+    if (existing?.status === 'done' && existing.result_json) {
+      try {
+        replayStoredSse(reply, JSON.parse(existing.result_json));
+        return;
+      } catch {
+        failIdempotency(db, idempotencyKey);
+      }
+    } else if (existing) {
+      return reply.code(409).send({
+        code: 'TURN_IN_PROGRESS',
+        message: 'same idempotency key is already running',
+      });
+    }
+    beginIdempotency(db, { key: idempotencyKey, unitId: req.params.id });
+  }
+
   reply.hijack();
-  reply.raw.writeHead(200, {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-cache, no-transform',
-    connection: 'keep-alive',
-    'x-accel-buffering': 'no',
-  });
+  reply.raw.writeHead(200, SSE_HEADERS);
 
   const send = (event, data) => {
     reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -633,9 +741,17 @@ app.post('/api/units/:id/turns/stream', async (req, reply) => {
       onEvent: (event) => send(event.type, event),
       onDelta: (delta) => send('delta', { text: delta }),
     });
+    if (idempotencyKey) {
+      completeIdempotency(db, {
+        key: idempotencyKey,
+        turnId: result.turn_id,
+        result,
+      });
+    }
     send('done', result);
     reply.raw.end();
   } catch (error) {
+    if (idempotencyKey) failIdempotency(db, idempotencyKey);
     send('error', {
       code: 'TURN_FAILED',
       message: error instanceof Error ? error.message : String(error),

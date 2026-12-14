@@ -120,14 +120,23 @@ type RetrievalInfo = {
   } | null;
 } | null;
 
+type TurnPlan = {
+  version?: number;
+  affect?: string;
+  expression?: Record<string, number>;
+  motion?: { name?: string; intensity?: number; duration_ms?: number } | null;
+};
+
 type TurnResult = {
   turn_id: string;
   phase: string;
+  scope?: string | null;
   mode?: string;
   preface: string;
   answer: string;
   speech: string;
   affect: string;
+  turn_plan?: TurnPlan;
   citations: Citation[];
   retrieval?: RetrievalInfo;
   harness?: {
@@ -244,6 +253,19 @@ const SESSION_MODES: { id: SessionMode; label: string; start: string }[] = [
   { id: 'review', label: '复习', start: '开始复习' },
 ];
 
+type Tone = 'familiar' | 'normal' | 'serious';
+
+type AliceSettings = {
+  tone: Tone;
+  strict_material: boolean;
+};
+
+const TONE_OPTIONS: { id: Tone; label: string }[] = [
+  { id: 'familiar', label: '非常熟悉' },
+  { id: 'normal', label: '正常' },
+  { id: 'serious', label: '严肃' },
+];
+
 const COVERAGE_LABELS: Record<string, string> = {
   full: '完整覆盖',
   partial: '部分覆盖',
@@ -260,6 +282,49 @@ function normalizeMode(mode: string | undefined): SessionMode {
 
 function modeLabel(mode: SessionMode) {
   return SESSION_MODES.find((item) => item.id === mode)?.label ?? '教学';
+}
+
+function truncateText(text: string, max = 24) {
+  const value = String(text ?? '').trim().replace(/\s+/g, ' ');
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function bandLabel(band?: string | null) {
+  if (band === 'full') return '全对';
+  if (band === 'half') return '对一半';
+  if (band === 'off_topic') return '跑题';
+  if (band === 'skipped') return '跳过';
+  return band ?? '';
+}
+
+function buildRoundSummary(trace: TurnResult | null, question: string) {
+  if (!trace) return '完成一轮对话后会显示摘要。';
+  const quote = question ? `「${truncateText(question)}」` : '你的问题';
+  if (trace.agent?.band) {
+    const score =
+      trace.agent.raw_score !== null && trace.agent.raw_score !== undefined
+        ? `${trace.agent.raw_score}/${trace.agent.max_score ?? 5}`
+        : '';
+    const next = trace.active_question ? '下一题已准备好。' : '本轮测验结束。';
+    return `本轮完成 1 道题${score ? `：得分 ${score}` : ''}（${bandLabel(trace.agent.band)}）。${next}`;
+  }
+  if (trace.phase === 'plan') return '本轮查看了学习计划。';
+  if (trace.phase === 'review') return '本轮进行了复习回忆。';
+  if (trace.phase === 'quiz' || trace.phase === 'interview') {
+    return trace.agent?.action === 'ask' ? '本轮出了一道题，等你作答。' : '本轮进行了测验。';
+  }
+  if (trace.phase === 'command') return '本轮执行了一个控制命令。';
+  if (trace.scope === 'general') return `本轮用通用知识回答了${quote}。`;
+  if (trace.phase === 'explain' || trace.phase === 'chat') {
+    const cites = trace.citations?.length ? `，引用了 ${trace.citations.length} 条材料` : '';
+    return `本轮${trace.phase === 'explain' ? '讲解了' : '回应了'}${quote}${cites}。`;
+  }
+  return '本轮已完成。';
+}
+
+function createIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID();
+  return `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 function todayLocal() {
@@ -440,11 +505,15 @@ export default function AgentSidebar() {
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
-  const [harnessMode, setHarnessMode] = useState(false);
   const [dockMode, setDockMode] = useState<DockMode>('normal');
   const [mode, setMode] = useState<SessionMode>('explain');
   const [modeError, setModeError] = useState('');
   const [switchingMode, setSwitchingMode] = useState(false);
+  const [tone, setTone] = useState<Tone>('normal');
+  const [strictMaterial, setStrictMaterial] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState('');
+  const [progressLabel, setProgressLabel] = useState('');
   const [activeQuestion, setActiveQuestion] = useState<{
     question: string;
     index?: number;
@@ -468,6 +537,10 @@ export default function AgentSidebar() {
   const [pendingMaterialId, setPendingMaterialId] = useState<string | null>(null);
   const [materialActionError, setMaterialActionError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const revealRef = useRef<
+    Map<string, { preface: string; full: string; shown: string; cursor: number }>
+  >(new Map());
+  const activeAssistantIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (booted.current) return;
@@ -578,14 +651,81 @@ export default function AgentSidebar() {
   }, []);
 
   useEffect(() => {
-    fetch('/api/health')
+    fetch('/api/settings')
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { harness?: { mode?: string } } | null) => {
-        setHarnessMode(data?.harness?.mode === 'on');
+      .then((data: { settings?: Partial<AliceSettings> } | null) => {
+        if (!data?.settings) return;
+        if (data.settings.tone) setTone(data.settings.tone);
+        setStrictMaterial(Boolean(data.settings.strict_material));
       })
       .catch(() => {
-        // health 不可用时保持 legacy 流式路径
+        // 设置读取失败时保持默认值
       });
+  }, []);
+
+  useEffect(() => {
+    const finalize = (assistantId: string) => {
+      const state = revealRef.current.get(assistantId);
+      if (!state || !state.full) return;
+      state.shown = state.full;
+      state.cursor = state.full.length;
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === assistantId
+            ? { ...message, text: [state.preface, state.full].filter(Boolean).join('\n\n') }
+            : message,
+        ),
+      );
+    };
+
+    const onSentenceStart = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        assistantId?: string;
+        sentence?: string;
+        kind?: string;
+      }>).detail;
+      if (!detail?.assistantId || !detail.sentence || detail.kind === 'preface') return;
+      const state = revealRef.current.get(detail.assistantId);
+      if (!state) return;
+      if (state.full) {
+        const index = state.full.indexOf(detail.sentence, state.cursor);
+        if (index >= 0) {
+          state.cursor = index + detail.sentence.length;
+          state.shown = state.full.slice(0, state.cursor);
+        } else {
+          state.shown = `${state.shown}${detail.sentence}`;
+          state.cursor = state.shown.length;
+        }
+      } else {
+        state.shown = `${state.shown}${detail.sentence}`;
+      }
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === detail.assistantId
+            ? { ...message, text: [state.preface, state.shown].filter(Boolean).join('\n\n') }
+            : message,
+        ),
+      );
+    };
+
+    const onSpeechEnd = () => {
+      const id = activeAssistantIdRef.current;
+      if (id) finalize(id);
+    };
+
+    const onSpeakReset = () => {
+      const id = activeAssistantIdRef.current;
+      if (id) finalize(id);
+    };
+
+    window.addEventListener('alice:sentence-start', onSentenceStart);
+    window.addEventListener('alice:speech-end', onSpeechEnd);
+    window.addEventListener('alice:speak-reset', onSpeakReset);
+    return () => {
+      window.removeEventListener('alice:sentence-start', onSentenceStart);
+      window.removeEventListener('alice:speech-end', onSpeechEnd);
+      window.removeEventListener('alice:speak-reset', onSpeakReset);
+    };
   }, []);
 
   useEffect(() => {
@@ -595,7 +735,7 @@ export default function AgentSidebar() {
     };
     window.addEventListener('alice:voice-text', onVoice);
     return () => window.removeEventListener('alice:voice-text', onVoice);
-  }, [busy, unitId, harnessMode]);
+  }, [busy, unitId]);
 
   useEffect(() => {
     const active = materials.some(
@@ -680,9 +820,37 @@ export default function AgentSidebar() {
     }
   }
 
+  async function saveSettings(patch: Partial<AliceSettings>) {
+    if (settingsSaving) return;
+    setSettingsSaving(true);
+    setSettingsError('');
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        settings?: Partial<AliceSettings>;
+        message?: string;
+      };
+      if (!res.ok) throw new Error(data.message || `保存失败 (${res.status})`);
+      if (data.settings?.tone) setTone(data.settings.tone);
+      if (typeof data.settings?.strict_material === 'boolean') {
+        setStrictMaterial(data.settings.strict_material);
+      }
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSettingsSaving(false);
+    }
+  }
+
   async function send(text: string, options: { fromVoice?: boolean } = {}) {
     if (busy || !unitId || !text.trim()) return;
+    const idempotencyKey = createIdempotencyKey();
     setBusy(true);
+    setProgressLabel('思考中');
     const userId = `u-${Date.now()}`;
     const assistantId = `a-${Date.now()}`;
     setMessages((current) => [
@@ -691,6 +859,9 @@ export default function AgentSidebar() {
       { id: assistantId, role: 'assistant', text: '', meta: '爱丽丝 · 思考中…' },
     ]);
     window.dispatchEvent(new CustomEvent('alice:speak-reset'));
+    revealRef.current.set(assistantId, { preface: '', full: '', shown: '', cursor: 0 });
+    activeAssistantIdRef.current = assistantId;
+    window.dispatchEvent(new CustomEvent('alice:presence', { detail: { state: 'thinking' } }));
 
     let preface = '';
     let answer = '';
@@ -706,7 +877,10 @@ export default function AgentSidebar() {
       );
     };
 
-    const assistantText = () => (preface ? `${preface}\n\n${answer}` : answer);
+    const assistantText = () => {
+      const state = revealRef.current.get(assistantId);
+      return [preface, state?.shown ?? ''].filter(Boolean).join('\n\n');
+    };
 
     const flushSentences = (flushAll = false) => {
       for (;;) {
@@ -716,7 +890,11 @@ export default function AgentSidebar() {
           sentenceBuffer = sentenceBuffer.slice(hardIndex + 1);
           if (sentence) {
             sentenceCount += 1;
-            window.dispatchEvent(new CustomEvent('alice:speak-sentence', { detail: { text: sentence } }));
+            window.dispatchEvent(
+              new CustomEvent('alice:speak-sentence', {
+                detail: { text: sentence, assistantId, kind: 'answer' },
+              }),
+            );
           }
           continue;
         }
@@ -733,7 +911,11 @@ export default function AgentSidebar() {
             sentenceBuffer = sentenceBuffer.slice(softIndex + 1);
             if (sentence) {
               sentenceCount += 1;
-              window.dispatchEvent(new CustomEvent('alice:speak-sentence', { detail: { text: sentence } }));
+              window.dispatchEvent(
+                new CustomEvent('alice:speak-sentence', {
+                  detail: { text: sentence, assistantId, kind: 'answer' },
+                }),
+              );
             }
             continue;
           }
@@ -745,12 +927,35 @@ export default function AgentSidebar() {
         sentenceBuffer = '';
         if (rest) {
           sentenceCount += 1;
-          window.dispatchEvent(new CustomEvent('alice:speak-sentence', { detail: { text: rest } }));
+          window.dispatchEvent(
+            new CustomEvent('alice:speak-sentence', {
+              detail: { text: rest, assistantId, kind: 'answer' },
+            }),
+          );
         }
       }
     };
 
-    const applyResult = (result: TurnResult) => {
+    const applyResult = (result: TurnResult, options: { resetReveal?: boolean } = {}) => {
+      const state = revealRef.current.get(assistantId) ?? {
+        preface: '',
+        full: '',
+        shown: '',
+        cursor: 0,
+      };
+      preface = result.preface ?? '';
+      state.preface = preface;
+      state.full = result.answer ?? '';
+      if (options.resetReveal) {
+        state.shown = '';
+        state.cursor = 0;
+      }
+      if (!result.speech?.trim()) {
+        state.shown = state.full;
+        state.cursor = state.full.length;
+      }
+      revealRef.current.set(assistantId, state);
+      const displayText = [state.preface, state.shown].filter(Boolean).join('\n\n');
       const scoreText =
         result.agent?.raw_score !== null && result.agent?.raw_score !== undefined
           ? ` · 得分 ${result.agent.raw_score}/${result.agent.max_score ?? 5}`
@@ -762,7 +967,7 @@ export default function AgentSidebar() {
           message.id === assistantId
             ? {
                 ...message,
-                text: `${result.preface ? `${result.preface}\n\n` : ''}${result.answer}`,
+                text: displayText,
                 meta: `爱丽丝 · ${phaseLabel(result.phase)}${scoreText} · ${result.affect}`,
                 citations: result.citations ?? [],
               }
@@ -787,45 +992,65 @@ export default function AgentSidebar() {
       );
       setTrace(result);
       setCitations(result.citations ?? []);
+      if (result.turn_plan) {
+        window.dispatchEvent(
+          new CustomEvent('alice:turn-plan', { detail: { plan: result.turn_plan } }),
+        );
+      } else if (result.agent?.band === 'full') {
+        window.dispatchEvent(
+          new CustomEvent('alice:turn-plan', {
+            detail: {
+              plan: {
+                affect: 'happy',
+                expression: { happy: 0.65, relaxed: 0.2 },
+                motion: { name: 'nod', intensity: 1, duration_ms: 900 },
+              },
+            },
+          }),
+        );
+      } else if (['half', 'off_topic', 'skipped'].includes(result.agent?.band ?? '')) {
+        window.dispatchEvent(
+          new CustomEvent('alice:turn-plan', {
+            detail: {
+              plan: {
+                affect: 'thinking',
+                expression: { surprised: 0.55, sad: 0.12, relaxed: 0.1 },
+                motion: { name: 'tilt_head', intensity: 1, duration_ms: 900 },
+              },
+            },
+          }),
+        );
+      } else {
+        window.dispatchEvent(
+          new CustomEvent('alice:presence', { detail: { state: 'idle' } }),
+        );
+      }
+      setProgressLabel('');
     };
 
-    const fallbackFullTurn = async () => {
+    const fallbackFullTurn = async (key: string) => {
       const res = await fetch(`/api/units/${unitId}/turns`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'idempotency-key': key },
         body: JSON.stringify({ text }),
       });
       const result = (await res.json()) as TurnResult & { message?: string };
       if (!res.ok) throw new Error(result.message || `turn failed (${res.status})`);
-      applyResult(result);
+      applyResult(result, { resetReveal: true });
       const spoken = result.speech?.trim();
       if (spoken) {
         window.dispatchEvent(
           new CustomEvent(options.fromVoice ? 'alice:speak-sentence' : 'alice:speak', {
-            detail: { text: spoken, affect: result.affect },
+            detail: { text: spoken, affect: result.affect, assistantId, kind: 'answer' },
           }),
         );
       }
     };
 
-    if (harnessMode) {
-      try {
-        await fallbackFullTurn();
-      } catch (error) {
-        updateAssistant(
-          `这轮没跑完：${error instanceof Error ? error.message : String(error)}`,
-          '爱丽丝 · 出错',
-        );
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-
     try {
       const res = await fetch(`/api/units/${unitId}/turns/stream`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'idempotency-key': idempotencyKey },
         body: JSON.stringify({ text }),
       });
       if (!res.ok || !res.body) throw new Error(`stream failed (${res.status})`);
@@ -853,6 +1078,8 @@ export default function AgentSidebar() {
           if (event === 'start') {
             preface = typeof payload.preface === 'string' ? payload.preface : '';
             currentPhase = typeof payload.phase === 'string' ? payload.phase : '';
+            const state = revealRef.current.get(assistantId);
+            if (state) state.preface = preface;
             updateAssistant(
               preface,
               `爱丽丝 · ${phaseLabel(currentPhase)} · 正在输入…`,
@@ -860,7 +1087,9 @@ export default function AgentSidebar() {
             if (preface.trim()) {
               sentenceCount += 1;
               window.dispatchEvent(
-                new CustomEvent('alice:speak-sentence', { detail: { text: preface } }),
+                new CustomEvent('alice:speak-sentence', {
+                  detail: { text: preface, assistantId, kind: 'preface' },
+                }),
               );
             }
           } else if (event === 'delta') {
@@ -872,6 +1101,13 @@ export default function AgentSidebar() {
               assistantText(),
               `爱丽丝 · ${phaseLabel(currentPhase)} · 正在输入…`,
             );
+          } else if (event === 'progress') {
+            const label =
+              typeof payload.label === 'string' && payload.label.trim()
+                ? payload.label.trim()
+                : '处理中';
+            setProgressLabel(label);
+            updateAssistant(assistantText(), `爱丽丝 · ${label}…`);
           } else if (event === 'done') {
             doneResult = payload as unknown as TurnResult;
           } else if (event === 'error') {
@@ -886,28 +1122,36 @@ export default function AgentSidebar() {
       if (sentenceCount === 0 && doneResult.speech?.trim()) {
         window.dispatchEvent(
           new CustomEvent('alice:speak', {
-            detail: { text: doneResult.speech, affect: doneResult.affect },
+            detail: {
+              text: doneResult.speech,
+              affect: doneResult.affect,
+              assistantId,
+              kind: 'answer',
+            },
           }),
         );
       }
     } catch (error: unknown) {
-      if (!answer) {
-        try {
-          await fallbackFullTurn();
-        } catch (fallbackError: unknown) {
-          updateAssistant(
-            `出错了：${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
-            'agent · error',
-          );
-        }
-      } else {
+      window.dispatchEvent(new CustomEvent('alice:speak-reset'));
+      answer = '';
+      sentenceBuffer = '';
+      sentenceCount = 0;
+      setProgressLabel('重试中');
+      updateAssistant('正在重新获取完整回答…', '爱丽丝 · 重试中');
+      try {
+        await fallbackFullTurn(idempotencyKey);
+      } catch (fallbackError: unknown) {
+        window.dispatchEvent(
+          new CustomEvent('alice:presence', { detail: { state: 'idle' } }),
+        );
         updateAssistant(
-          `${assistantText()}\n\n[流式中断：${error instanceof Error ? error.message : String(error)}]`,
+          `出错了：${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
           'agent · error',
         );
       }
     } finally {
       setBusy(false);
+      setProgressLabel('');
     }
   }
 
@@ -1107,6 +1351,17 @@ export default function AgentSidebar() {
     setOpenCollections(allCollectionsOpen ? new Set() : new Set(filteredGroups.map((group) => group.id)));
   }
 
+  const planDone = plan.filter((item) => item.status === 'done').length;
+  const planMinutes = plan
+    .filter((item) => item.status === 'done')
+    .reduce((sum, item) => sum + (item.target_minutes ?? 0), 0);
+  const lastUserQuestion =
+    [...messages].reverse().find((message) => message.role === 'user')?.text?.trim() ?? '';
+  const roundSummaryText = buildRoundSummary(trace, lastUserQuestion);
+  const roundStatus = busy ? progressLabel || '进行中' : trace ? '已完成' : '等待开始';
+  const roundCitations = trace?.citations?.length ?? citations.length;
+  const toneLabel = TONE_OPTIONS.find((item) => item.id === tone)?.label ?? '正常';
+
   return (
     <>
       {dockMode === 'hidden' ? (
@@ -1227,8 +1482,24 @@ export default function AgentSidebar() {
         <header className="agent-sidebar-head">
           <p className="eyebrow">Agent runtime</p>
           <h2>爱丽丝的侧边栏</h2>
-          <p className="agent-info">{info}</p>
+          <p className="agent-info">
+            {info} ·{' '}
+            <a className="agent-link" href="/library">
+              知识库管理
+            </a>
+          </p>
         </header>
+
+        <section className="agent-card agent-round-card">
+          <div className="agent-round-head">
+            <h3>本轮摘要</h3>
+            <span className={`agent-round-status ${busy ? 'busy' : ''}`}>{roundStatus}</span>
+          </div>
+          <p className="agent-round-summary">{roundSummaryText}</p>
+          <p className="agent-muted">
+            {roundCitations > 0 ? `引用材料 ${roundCitations} 条` : '本轮还没有引用'}
+          </p>
+        </section>
 
         <section className="agent-card">
           <h3>学习模式</h3>
@@ -1270,9 +1541,46 @@ export default function AgentSidebar() {
           {modeError && <p className="agent-error">{modeError}</p>}
         </section>
 
-        <section className="agent-card agent-dropzone-card">
+        <details className="agent-card agent-collapsible">
+          <summary>
+            <span>爱丽丝设置</span>
+            <span className="agent-muted">{toneLabel}</span>
+          </summary>
+          <div className="agent-tone-grid">
+            {TONE_OPTIONS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={tone === item.id ? 'active' : ''}
+                disabled={settingsSaving}
+                onClick={() => void saveSettings({ tone: item.id })}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <label className="agent-setting-toggle">
+            <input
+              type="checkbox"
+              checked={strictMaterial}
+              disabled={settingsSaving}
+              onChange={(event) => void saveSettings({ strict_material: event.target.checked })}
+            />
+            <span>严格材料模式</span>
+          </label>
+          <p className="agent-muted">
+            严格模式下只按你的材料回答；平时材料没覆盖会用通用知识兜底并标注。
+          </p>
+          {settingsError && <p className="agent-error">{settingsError}</p>}
+        </details>
+
+        <details className="agent-card agent-dropzone-card agent-collapsible">
+        <summary>
+          <span>知识库</span>
+          <span className="agent-muted">{visibleMaterials.length} 个文档</span>
+        </summary>
         <div className="agent-kb-head">
-          <h3>知识库</h3>
+          <span className="agent-muted">上传 / 管理</span>
           <button
             type="button"
             className="agent-kb-toggle"
@@ -1388,11 +1696,16 @@ export default function AgentSidebar() {
             )}
           </div>
         )}
-      </section>
+      </details>
 
       <section className="agent-card">
         <div className="agent-card-head">
           <h3>学习计划</h3>
+          {plan.length > 0 && (
+            <span className="agent-muted agent-plan-progress">
+              {planDone}/{plan.length} 已完成 · {planMinutes} 分钟
+            </span>
+          )}
           <button
             type="button"
             className="agent-link"
@@ -1527,12 +1840,15 @@ export default function AgentSidebar() {
         {planError && <p className="agent-error">{planError}</p>}
       </section>
 
-      <section className="agent-card">
+      <details className="agent-card agent-collapsible">
+        <summary>详情 / 调试</summary>
+        <div className="agent-detail-body">
+      <section className="agent-detail-section">
         <h3>记忆</h3>
         <p>{memory}</p>
       </section>
 
-      <section className="agent-card">
+      <section className="agent-detail-section">
         <h3>Agent Trace</h3>
         {!trace ? (
           <p className="agent-muted">还没有回合</p>
@@ -1586,7 +1902,7 @@ export default function AgentSidebar() {
         )}
       </section>
 
-      <section className="agent-card">
+      <section className="agent-detail-section">
         <h3>检索</h3>
         {!trace?.retrieval ? (
           <p className="agent-muted">本轮没有触发知识检索</p>
@@ -1638,7 +1954,7 @@ export default function AgentSidebar() {
         )}
       </section>
 
-      <section className="agent-card">
+      <section className="agent-detail-section">
         <h3>最近引用 / 来源</h3>
         {citations.length === 0 ? (
           <p className="agent-muted">本轮没有可引用来源</p>
@@ -1654,6 +1970,8 @@ export default function AgentSidebar() {
           </ul>
         )}
       </section>
+        </div>
+      </details>
       </aside>
     </>
   );

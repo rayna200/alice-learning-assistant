@@ -1,51 +1,95 @@
+import { normalizeTone } from './persona.mjs';
+
 const PHASES = ['explain', 'check', 'quiz', 'review', 'plan', 'chat'];
 const KNOWLEDGE_RE = /什么是|是什么|为什么|如何|怎么|解释|区别|原理|流程|介绍|讲讲|说说|含义|作用|优缺点|对比|选型|方案|方法|步骤|指什么/;
+const MATERIAL_REF_RE = /(材料|资料|笔记|课件|章节|这一节|那一节|这段|这篇|这本书|书里|文中|文档|PDF|你给的|我上传|知识库|作者|原文|上面说|刚才说)/iu;
+const STUDY_TERM_EN_RE = /\b(?:RAG|Agent|LLM|AI|Transformer|embedding|chunk|token|prompt|API|SQL|LoRA|RLHF|QKV|Q\/K\/V|K\/V|TurnPlan|Outbox|Idempotency|Director|Guard|Scheduler|Memobase|Live2D|VRM|SSE|WebSocket|RRF|FTS|BM25|BGE|SQLite|Postgres|Redis|Flutter|Three\.?js)\b/iu;
+const STUDY_TERM_CN_RE = /(检索|向量|大模型|模型|提示词|上下文|智能体|记忆|规划|工具调用|评估|护栏|微调|训练|推理|神经网络|深度学习|机器学习|算法|数据结构|代码|函数|数据库|部署|注意力|反向传播|梯度|损失函数|过拟合|正则化|卷积|位置编码|多智能体|工作流|向量数据库|检索增强|生成式|对齐|幻觉|越权|父子索引|索引|幂等|断点恢复|混合检索|重排|覆盖率|校准|召回|精排|切块|分块|向量化|语义搜索|工具链|任务拆解|上下文窗口|评测|回放|续播|投递|编排|导演|守卫|记忆服务|用户画像|情景记忆|事件总线|消息队列|状态机|超时|重试|限流|熔断|回滚|知识图谱|相似度|召回率|精确率|灰度|可观测|链路追踪|埋点)/u;
+const GENERAL_MARKER_RE = /(哪一?年|几几年|什么时候|哪一天|谁|哪里|哪个国家|多少|为什么|为啥|如何|怎么|介绍|讲讲|说说|对比|区别|历史|地理|科学|物理|化学|生物|数学|天气|新闻|常识|生活|健康|法律|金融|国家|城市|首都|人口|面积|成立|建立|发明|发现|诞生|出生|去世)/u;
+const DEFINITION_RE = /(什么是|是什么|指的是|解释一下|定义)/u;
+const FOLLOW_UP_RE = /^(为什么|那|这|它|他|她|继续|还有|然后|所以|具体|举个例子|展开|再说|呢)/u;
+const PLAN_RE = /(学习计划|制定.*计划|计划表|今天的计划|本周的计划|安排一下|怎么安排|今天.*(学什么|做什么|怎么学))/u;
 
-export function route(userText) {
+function classifyScope(text, options = {}) {
+  if (MATERIAL_REF_RE.test(text)) return 'material';
+  if (STUDY_TERM_EN_RE.test(text) || STUDY_TERM_CN_RE.test(text)) return 'material';
+  const previous = options.previousUserText;
+  if (previous && FOLLOW_UP_RE.test(text) && text.replace(/\s+/gu, '').length <= 8) {
+    return classifyScope(previous, {});
+  }
+  if (GENERAL_MARKER_RE.test(text)) return 'general';
+  if (DEFINITION_RE.test(text)) return 'general';
+  return 'ambiguous';
+}
+
+export function route(userText, options = {}) {
   const text = userText.trim();
+  const previousUserText = options.recentTurns?.at(-1)?.user_text ?? options.previousUserText ?? null;
   if (/跳过|换一题|下一题|重复|再说一遍|停止|别说了/.test(text)) {
-    return { phase: 'command', reason: 'keyword:command', needsKnowledge: false, startAssessment: false };
+    return { phase: 'command', reason: 'keyword:command', needsKnowledge: false, startAssessment: false, scope: null };
   }
   if (/开始模拟面试|开始面试|模拟面试/.test(text)) {
-    return { phase: 'interview', reason: 'keyword:start:interview', needsKnowledge: false, startAssessment: true };
+    return { phase: 'interview', reason: 'keyword:start:interview', needsKnowledge: false, startAssessment: true, scope: null };
   }
   if (/开始复习/.test(text)) {
-    return { phase: 'review', reason: 'keyword:start:review', needsKnowledge: false, startAssessment: true };
+    return { phase: 'review', reason: 'keyword:start:review', needsKnowledge: false, startAssessment: true, scope: null };
   }
   if (/考考我|测验|出题|做题/.test(text)) {
-    return { phase: 'quiz', reason: 'keyword:quiz', needsKnowledge: false, startAssessment: true };
+    return { phase: 'quiz', reason: 'keyword:quiz', needsKnowledge: false, startAssessment: true, scope: null };
   }
-  if (/计划|今天|本周|安排/.test(text)) {
-    return { phase: 'plan', reason: 'keyword:plan', needsKnowledge: false, startAssessment: false };
+  if (PLAN_RE.test(text)) {
+    return { phase: 'plan', reason: 'keyword:plan', needsKnowledge: false, startAssessment: false, scope: null };
   }
   if (/上次|卡住|记得|忘|复习/.test(text)) {
-    return { phase: 'review', reason: 'keyword:review', needsKnowledge: false, startAssessment: false };
+    return { phase: 'review', reason: 'keyword:review', needsKnowledge: false, startAssessment: false, scope: null };
   }
   if (/检查|我说一遍|复述/.test(text)) {
-    return { phase: 'check', reason: 'keyword:check', needsKnowledge: true, startAssessment: false };
-  }
-  if (KNOWLEDGE_RE.test(text)) {
-    return { phase: 'explain', reason: 'keyword:explain', needsKnowledge: true, startAssessment: false };
+    return { phase: 'check', reason: 'keyword:check', needsKnowledge: true, startAssessment: false, scope: 'material' };
   }
   const compact = text.replace(/\s+/gu, '');
+  const isQuestion = /[?？]/u.test(text) && compact.length >= 6;
+  if (KNOWLEDGE_RE.test(text) || isQuestion) {
+    const scope = classifyScope(text, { previousUserText });
+    return {
+      phase: 'explain',
+      reason: `scope:${scope}`,
+      needsKnowledge: true,
+      startAssessment: false,
+      scope,
+    };
+  }
   return {
     phase: 'chat',
     reason: 'fallback:chat',
-    needsKnowledge: /[?？]/u.test(text) && compact.length >= 6,
+    needsKnowledge: false,
     startAssessment: false,
+    scope: null,
   };
 }
 
 export function preface(phase, userText, options = {}) {
   const scoring = Boolean(options.scoring);
+  const tone = normalizeTone(options.tone);
+  const scope = options.scope;
   if (phase === 'quiz') return scoring ? '我们看看你刚才的回答。' : '好，我们来做个快速检查。';
   if (phase === 'interview') return scoring ? '谢谢你的回答，我来给反馈。' : '我来扮演面试官，先问一个问题。';
   if (phase === 'review') return scoring ? '我们看看这次复习的效果。' : '我们先复习上次卡住的地方。';
-  if (phase === 'explain') return '我先从你的材料里找一下，再用人话讲给你。';
+  if (phase === 'explain') {
+    if (options.strictMaterial) return '现在是严格材料模式，我只按材料回答。';
+    if (scope === 'general') {
+      if (tone === 'serious') return '以下为通用知识回答。';
+      if (tone === 'familiar') return '这个我直接答。';
+      return '这个用通用知识直接答。';
+    }
+    if (tone === 'serious') return '开始检索材料。';
+    if (tone === 'familiar') return '我先翻翻你的材料。';
+    return '我先从你的材料里找一下，找不到就用通用知识补。';
+  }
   if (phase === 'check') return '好，你先说，我来听有没有漏。';
   if (phase === 'command') return '收到。';
   if (phase === 'plan') return '我看一下你的学习计划。';
-  return '嗯，我想想怎么接你这句话。';
+  if (tone === 'familiar') return '我在，你说。';
+  return '';
 }
 
 export function affectFor(phase) {

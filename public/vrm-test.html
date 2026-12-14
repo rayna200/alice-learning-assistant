@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>爱丽丝 · VRM TurnPlan 测试</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #f5f1ea;
+        color: #2a2520;
+        font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+      }
+      #stage {
+        position: fixed;
+        inset: 0;
+      }
+      #stage canvas { display: block; }
+      .hud {
+        position: fixed;
+        top: 18px;
+        left: 18px;
+        z-index: 10;
+        width: min(360px, calc(100vw - 36px));
+      }
+      .hud h1 {
+        margin: 0 0 4px;
+        font-size: 18px;
+        font-weight: 600;
+      }
+      .hud p {
+        margin: 0 0 10px;
+        font-size: 12px;
+        color: #8a7d6e;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .controls button {
+        border: 1px solid #d8cdbc;
+        border-radius: 10px;
+        background: #fffaf3;
+        color: #4a4035;
+        padding: 9px 12px;
+        font: inherit;
+        font-size: 13px;
+        cursor: pointer;
+        box-shadow: 0 2px 8px rgba(70, 50, 30, 0.06);
+      }
+      .controls button:hover { background: #fff; }
+      .controls button:active { transform: translateY(1px); }
+      .preview {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        z-index: 10;
+        width: min(360px, calc(100vw - 36px));
+        max-height: 42vh;
+        overflow: auto;
+        margin: 0;
+        padding: 10px 12px;
+        border: 1px solid #e4dccf;
+        border-radius: 10px;
+        background: rgba(255, 250, 243, 0.9);
+        color: #5c5246;
+        font-size: 11px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+      }
+      .status {
+        position: fixed;
+        left: 18px;
+        bottom: 18px;
+        z-index: 10;
+        margin: 0;
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: rgba(255, 250, 243, 0.9);
+        color: #8a7d6e;
+        font-size: 12px;
+      }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://unpkg.com/three@0.187.0/build/three.module.js",
+          "three/addons/": "https://unpkg.com/three@0.187.0/examples/jsm/",
+          "@pixiv/three-vrm": "https://unpkg.com/@pixiv/three-vrm@3.6.1/lib/three-vrm.module.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="stage"></div>
+
+    <div class="hud">
+      <h1>爱丽丝 · VRM TurnPlan 测试</h1>
+      <p>点击按钮触发假数据；跑通后把假数据换成真实 TurnPlan。</p>
+      <div class="controls">
+        <button type="button" data-preset="happy">开心点头</button>
+        <button type="button" data-preset="thinking">思考歪头</button>
+        <button type="button" data-preset="idle">恢复待机</button>
+      </div>
+    </div>
+
+    <p class="status" id="status">正在加载 VRM 模型…</p>
+    <pre class="preview" id="preview">等待触发…</pre>
+
+    <script type="module">
+      import * as THREE from 'three';
+      import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+      import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+
+      const container = document.getElementById('stage');
+      const statusEl = document.getElementById('status');
+      const previewEl = document.getElementById('preview');
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0xf5f1ea);
+
+      const camera = new THREE.PerspectiveCamera(
+        30,
+        container.clientWidth / Math.max(container.clientHeight, 1),
+        0.1,
+        20,
+      );
+      camera.position.set(0, 1.5, 2.35);
+      camera.lookAt(0, 1.25, 0);
+
+      const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      container.appendChild(renderer.domElement);
+
+      const hemi = new THREE.HemisphereLight(0xffffff, 0xbbb3a8, 1.6);
+      scene.add(hemi);
+      const key = new THREE.DirectionalLight(0xffffff, 1.4);
+      key.position.set(1.5, 2.5, 3);
+      scene.add(key);
+      const fill = new THREE.DirectionalLight(0xffe8d6, 0.7);
+      fill.position.set(-2, 1.5, 1);
+      scene.add(fill);
+
+      const lookTarget = new THREE.Object3D();
+      lookTarget.position.set(0, 1.35, 3);
+      scene.add(lookTarget);
+
+      const EXPRESSION_KEYS = ['happy', 'angry', 'sad', 'relaxed', 'surprised', 'neutral'];
+      const expressionTarget = { happy: 0, angry: 0, sad: 0, relaxed: 0, surprised: 0, neutral: 1 };
+      const expressionCurrent = { happy: 0, angry: 0, sad: 0, relaxed: 0, surprised: 0, neutral: 1 };
+      let motion = null;
+      let vrm = null;
+      const pointer = { x: 0, y: 0 };
+
+      function normalizeExpression(weights) {
+        const next = {};
+        for (const key of EXPRESSION_KEYS) next[key] = 0;
+        if (weights && typeof weights === 'object') {
+          for (const key of EXPRESSION_KEYS) {
+            const value = Number(weights[key] ?? 0);
+            if (Number.isFinite(value)) next[key] = Math.max(0, Math.min(1, value));
+          }
+        }
+        return next;
+      }
+
+      function setExpression(weights) {
+        const normalized = normalizeExpression(weights);
+        for (const key of EXPRESSION_KEYS) expressionTarget[key] = normalized[key];
+      }
+
+      function applyTurnPlan(plan) {
+        const data = plan && typeof plan === 'object' ? plan : {};
+        setExpression(data.expression ?? { neutral: 1 });
+        if (data.motion && data.motion.name && data.motion.name !== 'reset') {
+          motion = {
+            name: String(data.motion.name),
+            intensity: Math.max(0, Math.min(2, Number(data.motion.intensity ?? 1))),
+            durationMs: Math.max(100, Number(data.motion.duration_ms ?? 800)),
+            startedAt: performance.now(),
+          };
+        } else {
+          motion = null;
+        }
+        const label = data.motion?.name ? `${data.affect ?? 'neutral'} · ${data.motion.name}` : data.affect ?? 'neutral';
+        statusEl.textContent = `已触发：${label}`;
+        previewEl.textContent = JSON.stringify(data, null, 2);
+      }
+
+      window.applyTurnPlan = applyTurnPlan;
+
+      const PRESETS = {
+        happy: {
+          affect: 'happy',
+          expression: { happy: 0.65, relaxed: 0.2 },
+          motion: { name: 'nod', intensity: 1, duration_ms: 900 },
+        },
+        thinking: {
+          affect: 'thinking',
+          expression: { surprised: 0.55, sad: 0.12, relaxed: 0.1 },
+          motion: { name: 'tilt_head', intensity: 1, duration_ms: 900 },
+        },
+        idle: {
+          affect: 'neutral',
+          expression: { neutral: 1 },
+          motion: { name: 'reset', intensity: 1, duration_ms: 400 },
+        },
+      };
+
+      for (const button of document.querySelectorAll('[data-preset]')) {
+        button.addEventListener('click', () => {
+          applyTurnPlan(PRESETS[button.dataset.preset] ?? PRESETS.idle);
+        });
+      }
+
+      const loader = new GLTFLoader();
+      loader.register((parser) => new VRMLoaderPlugin(parser));
+      loader.load(
+        './assets/avatar.vrm',
+        (gltf) => {
+          const loaded = gltf.userData.vrm;
+          if (!loaded) {
+            statusEl.textContent = '加载成功，但文件里没有 VRM 数据';
+            return;
+          }
+          vrm = loaded;
+
+          VRMUtils.removeUnnecessaryVertices(gltf.scene);
+          VRMUtils.combineSkeletons(gltf.scene);
+          vrm.scene.traverse((obj) => {
+            obj.frustumCulled = false;
+          });
+          scene.add(vrm.scene);
+
+          const h = vrm.humanoid;
+          h?.getNormalizedBoneNode('hips')?.rotation.set(0, 0.04, 0.02);
+          h?.getNormalizedBoneNode('spine')?.rotation.set(0, -0.02, -0.015);
+          h?.getNormalizedBoneNode('chest')?.rotation.set(0, 0, 0.01);
+          h?.getNormalizedBoneNode('neck')?.rotation.set(0, -0.03, 0.01);
+          h?.getNormalizedBoneNode('head')?.rotation.set(0, 0.02, 0.02);
+          h?.getNormalizedBoneNode('leftUpperArm')?.rotation.set(0.12, 0.03, -1.18);
+          h?.getNormalizedBoneNode('rightUpperArm')?.rotation.set(0.18, -0.03, 1.2);
+          h?.getNormalizedBoneNode('leftLowerArm')?.rotation.set(0, 0, -0.3);
+          h?.getNormalizedBoneNode('rightLowerArm')?.rotation.set(0, 0, 0.55);
+          h?.getNormalizedBoneNode('leftUpperLeg')?.rotation.set(0.02, 0, 0.01);
+          h?.getNormalizedBoneNode('rightUpperLeg')?.rotation.set(0.02, 0, -0.01);
+          h?.getNormalizedBoneNode('leftLowerLeg')?.rotation.set(-0.02, 0, 0);
+          h?.getNormalizedBoneNode('rightLowerLeg')?.rotation.set(-0.02, 0, 0);
+
+          if (vrm.lookAt) vrm.lookAt.target = lookTarget;
+          vrm.expressionManager?.setValue('neutral', 1);
+          statusEl.textContent = '模型已就绪，点按钮试试';
+        },
+        undefined,
+        (error) => {
+          console.error(error);
+          statusEl.textContent = 'VRM 加载失败，检查 /assets/avatar.vrm';
+        },
+      );
+
+      window.addEventListener('pointermove', (event) => {
+        const rect = container.getBoundingClientRect();
+        const x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+        const y = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
+        pointer.x = Math.max(-1, Math.min(1, x));
+        pointer.y = Math.max(-1, Math.min(1, y));
+        lookTarget.position.set(pointer.x * 0.9, 1.35 + pointer.y * 0.35, 2.4);
+      });
+
+      const clock = new THREE.Clock();
+      let blinkCountdown = 2 + Math.random() * 2;
+      let blinkRemaining = 0;
+
+      renderer.setAnimationLoop(() => {
+        const delta = Math.min(clock.getDelta(), 0.05);
+        const t = clock.elapsedTime;
+
+        if (vrm) {
+          const h = vrm.humanoid;
+          const chest = h?.getNormalizedBoneNode('chest');
+          const hips = h?.getNormalizedBoneNode('hips');
+          const neck = h?.getNormalizedBoneNode('neck');
+          const head = h?.getNormalizedBoneNode('head');
+          const leftUpperArm = h?.getNormalizedBoneNode('leftUpperArm');
+          const rightUpperArm = h?.getNormalizedBoneNode('rightUpperArm');
+
+          if (chest) chest.rotation.x = Math.sin(t * 1.2) * 0.03;
+          vrm.scene.position.x = Math.sin(t * 0.55) * 0.008;
+          vrm.scene.position.y = Math.sin(t * 1.2) * 0.004;
+          if (hips) hips.rotation.z = 0.02 + Math.sin(t * 0.55) * 0.012;
+          if (leftUpperArm) leftUpperArm.rotation.x = 0.12 + Math.sin(t * 0.9) * 0.02;
+          if (rightUpperArm) rightUpperArm.rotation.x = 0.18 + Math.sin(t * 0.9 + 0.3) * 0.02;
+
+          let headX = 0.02 - pointer.y * 0.06;
+          let headY = pointer.x * 0.12;
+          let headZ = 0.02;
+          let neckX = -0.03 - pointer.y * 0.03;
+          let neckY = pointer.x * 0.06;
+          let neckZ = 0.01;
+
+          if (motion) {
+            const elapsed = (performance.now() - motion.startedAt) / 1000;
+            const duration = Math.max(0.1, motion.durationMs / 1000);
+            const progress = Math.min(1, elapsed / duration);
+            const ease = Math.sin(progress * Math.PI);
+            if (motion.name === 'nod') {
+              headX += ease * 0.18 * motion.intensity;
+              neckX += ease * 0.06 * motion.intensity;
+            } else if (motion.name === 'tilt_head') {
+              headZ += ease * 0.32 * motion.intensity;
+              neckZ += ease * 0.12 * motion.intensity;
+            }
+            if (progress >= 1) motion = null;
+          }
+
+          if (head) head.rotation.set(headX, headY, headZ);
+          if (neck) neck.rotation.set(neckX, neckY, neckZ);
+
+          blinkCountdown -= delta;
+          if (blinkCountdown <= 0 && blinkRemaining <= 0) {
+            blinkRemaining = 0.14;
+            blinkCountdown = 3 + Math.random() * 3;
+          }
+          let blink = 0;
+          if (blinkRemaining > 0) {
+            const progress = 1 - blinkRemaining / 0.14;
+            blink = Math.sin(progress * Math.PI);
+            blinkRemaining -= delta;
+          }
+
+          const lerp = 1 - Math.exp(-delta * 10);
+          for (const key of EXPRESSION_KEYS) {
+            expressionCurrent[key] = expressionCurrent[key] + (expressionTarget[key] - expressionCurrent[key]) * lerp;
+            vrm.expressionManager?.setValue(key, expressionCurrent[key]);
+          }
+          vrm.expressionManager?.setValue('blink', blink);
+          vrm.expressionManager?.setValue('aa', 0);
+          vrm.update(delta);
+        }
+
+        renderer.render(scene, camera);
+      });
+
+      window.addEventListener('resize', () => {
+        const w = container.clientWidth;
+        const h = Math.max(container.clientHeight, 1);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h);
+      });
+    </script>
+  </body>
+</html>

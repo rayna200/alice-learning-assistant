@@ -13,8 +13,26 @@ import {
   setActiveQuestion,
 } from './db.mjs';
 import { compose as composeMock, affectFor, preface, route } from './mock-llm.mjs';
-import { mimoEnabled, mimoCompose, mimoComposeStream } from './providers/mimo.mjs';
-import { ollamaChatEnabled, ollamaCompose } from './providers/ollama-chat.mjs';
+import { normalizeTone } from './persona.mjs';
+import { buildTurnOutcomePlan } from './turn-plan.mjs';
+import {
+  GENERAL_FALLBACK_LABEL,
+  GENERAL_LABEL,
+  STRICT_MATERIAL_MESSAGE,
+  ensureGeneralLabel,
+  wantsGeneralKnowledge,
+} from './general.mjs';
+import {
+  mimoEnabled,
+  mimoCompose,
+  mimoComposeStream,
+  mimoGeneralCompose,
+} from './providers/mimo.mjs';
+import {
+  ollamaChatEnabled,
+  ollamaCompose,
+  ollamaGeneralCompose,
+} from './providers/ollama-chat.mjs';
 import { buildCitations } from './kb/retrieval.mjs';
 import { getHarnessConfig, harnessPhaseSupported, harnessStepKind } from './harness/config.mjs';
 import { runHarnessTurn } from './harness/loop.mjs';
@@ -30,6 +48,17 @@ import {
   markQuizSessionStale,
   quizQuestionIsStale,
 } from './quiz.mjs';
+
+const PROGRAM_TOOL_LABELS = {
+  generate_quiz: '出题',
+  score_quiz_answer: '评分',
+  record_quiz_attempt: '记录答题',
+  advance_question: '准备下一题',
+  recall_memory: '回忆记忆',
+  remember: '记住',
+  get_plan: '读取计划',
+  propose_plan_change: '更新计划',
+};
 
 function eventPayload(trace) {
   return {
@@ -102,9 +131,79 @@ async function composeAnswer(args) {
   return result;
 }
 
+async function composeGeneral({ userText, history, tone, label, onDelta }) {
+  let raw = '';
+  let llm = { mode: 'mock' };
+  let lastError = null;
+
+  if (mimoEnabled()) {
+    try {
+      const result = await mimoGeneralCompose({ userText, history, tone });
+      raw = result.answer;
+      llm = result.llm;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  if (!raw && ollamaChatEnabled()) {
+    try {
+      const result = await ollamaGeneralCompose({ userText, history, tone });
+      raw = result.answer;
+      llm = result.llm;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  if (!raw) {
+    raw = '我这边暂时连不上通用知识模型，没法可靠回答；你可以检查一下 MiMo 配置。';
+    llm = {
+      mode: 'mock',
+      reason: lastError instanceof Error ? lastError.message : lastError ? String(lastError) : undefined,
+    };
+  }
+
+  const answer = ensureGeneralLabel(raw, label);
+  if (onDelta) {
+    for (const chunk of chunkText(answer)) {
+      onDelta(chunk);
+      await new Promise((resolve) => setTimeout(resolve, 8));
+    }
+  }
+  return {
+    answer,
+    speech: answer,
+    citations: [],
+    affect: 'happy',
+    llm,
+  };
+}
+
 function chunkText(text, size = 18) {
   const chunks = [];
   for (let index = 0; index < text.length; index += size) chunks.push(text.slice(index, index + size));
+  return chunks;
+}
+
+function chunkForStreaming(text, size = 24) {
+  let rest = String(text ?? '');
+  const chunks = [];
+  while (rest.length > 0) {
+    const limit = chunks.length === 0 ? Math.min(16, rest.length) : size;
+    const slice = rest.slice(0, limit);
+    const boundary = Math.max(
+      slice.lastIndexOf('。'),
+      slice.lastIndexOf('！'),
+      slice.lastIndexOf('？'),
+      slice.lastIndexOf('；'),
+      slice.lastIndexOf('\n'),
+      slice.lastIndexOf('，'),
+    );
+    const take = boundary >= Math.max(6, limit * 0.4) ? boundary + 1 : limit;
+    chunks.push(rest.slice(0, take));
+    rest = rest.slice(take);
+  }
   return chunks;
 }
 
@@ -172,14 +271,18 @@ export async function runTurn(db, {
   const { unit, conversation } = ctx;
   const sessionMode = normalizeMode(unit.teaching_mode);
   const activeQuestion = getActiveQuestion(db, unit.id);
+  const tone = normalizeTone(ctx.profile.preferences?.tone);
+  const strictSetting = Boolean(ctx.profile.preferences?.strict_material);
+  const strictMaterial = strictSetting && !wantsGeneralKnowledge(userText);
 
   const turnId = createTurn(db, { unitId, mode });
   addMessage(db, { turnId, role: 'user', text: userText });
   addEvent(db, { turnId, type: 'turn_start', payload: { userText, mode, sessionMode } });
 
-  const routed = route(userText);
+  const routed = route(userText, { recentTurns: ctx.recentTurns, nodeId: unit.node_id });
+  const isGeneral = routed.scope === 'general';
   let phase = routed.phase;
-  if (activeQuestion && routed.phase !== 'command' && routed.phase !== 'plan') {
+  if (activeQuestion && routed.phase !== 'command' && routed.phase !== 'plan' && !isGeneral) {
     phase = activeQuestion.mode ?? 'quiz';
   } else if (
     ['quiz', 'interview', 'review'].includes(sessionMode) &&
@@ -193,15 +296,20 @@ export async function runTurn(db, {
   const pre = preface(phase, userText, {
     scoring: Boolean(activeQuestion),
     mode: sessionMode,
+    scope: routed.scope,
+    tone,
+    strictMaterial,
   });
   addEvent(db, { turnId, type: 'preface', payload: { text: pre } });
   onEvent?.({
     type: 'start',
     turn_id: turnId,
     phase,
+    scope: routed.scope,
     preface: pre,
     affect: affectFor(phase),
     mode: sessionMode,
+    tone,
   });
 
   const trace = {
@@ -214,7 +322,7 @@ export async function runTurn(db, {
 
   const harnessConfig = getHarnessConfig();
   const observations = {};
-  const harnessEligible = harnessPhaseSupported(phase) && !activeQuestion;
+  const harnessEligible = harnessPhaseSupported(phase) && !activeQuestion && !isGeneral;
   let harnessComposed = null;
 
   if (harnessEligible && harnessConfig.mode !== 'off') {
@@ -248,6 +356,11 @@ export async function runTurn(db, {
           reranker,
           trace,
           config: harnessConfig,
+          tone,
+          strictMaterial,
+          retrievalQuery: buildRetrievalQuery(userText, ctx.recentTurns),
+          retrievalTopK: phase === 'check' ? 4 : harnessConfig.searchTopK,
+          onEvent,
         });
         observations.retrieval = harnessComposed.retrieval;
         observations.coverage = harnessComposed.retrieval?.coverage ?? 'zero';
@@ -266,6 +379,14 @@ export async function runTurn(db, {
   async function callTool(name, args, fn, options = {}) {
     stepNo += 1;
     const toolStart = performance.now();
+    if (name !== 'remember') {
+      onEvent?.({
+        type: 'progress',
+        stage: 'tool',
+        tool: name,
+        label: PROGRAM_TOOL_LABELS[name] ?? name,
+      });
+    }
     try {
       const result = await fn();
       const recorded = options.traceResult ? options.traceResult(result) : result;
@@ -537,6 +658,7 @@ export async function runTurn(db, {
   } else if (phase === 'review') {
     observations.memory = await callProgram('recall_memory', { scope: 'unit' });
   } else if (
+    !isGeneral &&
     routed.needsKnowledge &&
     ['explain', 'check', 'chat'].includes(phase)
   ) {
@@ -562,8 +684,52 @@ export async function runTurn(db, {
   }
 
   let composed;
+  let streamed = false;
   if (harnessComposed) {
     composed = harnessComposed;
+  } else if (isGeneral) {
+    observations.activeQuestion = activeQuestion ?? null;
+    if (strictMaterial) {
+      composed = {
+        answer: STRICT_MATERIAL_MESSAGE,
+        speech: STRICT_MATERIAL_MESSAGE,
+        citations: [],
+        warnings: ['STRICT_MATERIAL'],
+        llm: { mode: 'rule' },
+      };
+    } else {
+      composed = await composeGeneral({
+        userText,
+        history: ctx.recentTurns,
+        tone,
+        label: GENERAL_LABEL,
+        onDelta,
+      });
+      streamed = Boolean(onDelta);
+    }
+  } else if (
+    observations.retrieval?.coverage === 'zero' &&
+    ['explain', 'chat'].includes(phase)
+  ) {
+    if (strictMaterial) {
+      composed = {
+        answer: STRICT_MATERIAL_MESSAGE,
+        speech: STRICT_MATERIAL_MESSAGE,
+        citations: [],
+        warnings: ['STRICT_MATERIAL'],
+        llm: { mode: 'rule' },
+      };
+    } else {
+      composed = await composeGeneral({
+        userText,
+        history: ctx.recentTurns,
+        tone,
+        label: GENERAL_FALLBACK_LABEL,
+        onDelta,
+      });
+      composed.warnings = [...(composed.warnings ?? []), 'GENERAL_FALLBACK'];
+      streamed = Boolean(onDelta);
+    }
   } else {
     const composeArgs = {
       phase,
@@ -575,26 +741,35 @@ export async function runTurn(db, {
       plan: ctx.plan,
       history: ctx.recentTurns,
       citations: [],
+      tone,
     };
     composed = onDelta
       ? await composeAnswerStream(composeArgs, onDelta)
       : await composeAnswer(composeArgs);
+    streamed = Boolean(onDelta);
   }
   if (!harnessComposed && observations.retrieval?.warnings?.length) {
     composed.warnings = [
       ...new Set([...(composed.warnings ?? []), ...observations.retrieval.warnings]),
     ];
   }
-  if (!harnessComposed && observations.retrieval && ['explain', 'chat'].includes(phase)) {
-    const coverage = observations.retrieval.coverage;
-    if (coverage === 'zero') {
-      composed.answer = '这份资料里没讲这个点，我也不想编。要不要换一个材料或节点，或者让我用通用知识做个简短回答？';
-      composed.speech = '这份资料里没讲，我不想编；要不要换材料或节点？';
-      composed.citations = [];
-    } else if (composed.source_hits?.length) {
+  if (
+    !harnessComposed &&
+    !isGeneral &&
+    observations.retrieval &&
+    ['explain', 'chat'].includes(phase) &&
+    observations.retrieval.coverage !== 'zero'
+  ) {
+    if (composed.source_hits?.length) {
       composed.citations = buildCitations(composed.source_hits, { max: 3 });
     } else {
       composed.citations = observations.retrieval.citations ?? [];
+    }
+  }
+  if (onDelta && !streamed && composed.answer) {
+    for (const chunk of chunkForStreaming(composed.answer)) {
+      onDelta(chunk);
+      await new Promise((resolve) => setTimeout(resolve, 8));
     }
   }
   trace.llm = composed.llm;
@@ -681,6 +856,8 @@ export async function runTurn(db, {
     questionSource = observations.question.source_label ?? null;
   } else if (observations.quizComplete) {
     agentAction = 'complete';
+  } else if (routed.scope === 'general') {
+    agentAction = 'answer_general';
   } else if (phase === 'explain') {
     agentAction = 'teach';
   } else if (phase === 'plan') {
@@ -690,16 +867,26 @@ export async function runTurn(db, {
   const pendingPlanChange = observations.planChange
     ? { id: observations.planChange.request_id, change: observations.planChange.change }
     : null;
+  const quizBand = observations.quizAttempt?.band ?? null;
+  const turnPlan = buildTurnOutcomePlan({
+    text: composed.answer,
+    speech: composed.speech,
+    citations: composed.citations,
+    phaseAffect: affectFor(phase),
+    quizBand,
+  });
 
   return {
     turn_id: turnId,
     phase,
+    scope: routed.scope,
     mode: sessionMode,
     preface: pre,
     answer: composed.answer,
     speech: composed.speech,
     affect: affectFor(phase),
     citations: composed.citations,
+    turn_plan: turnPlan,
     warnings: composed.warnings ?? [],
     llm: composed.llm ?? { mode: 'mock' },
     command: composed.command ?? null,

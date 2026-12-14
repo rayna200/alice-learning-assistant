@@ -450,6 +450,98 @@ body {
   padding-left: 18px;
 }
 
+.agent-round-card {
+  background: #fffaf3;
+}
+
+.agent-round-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.agent-round-head h3 {
+  margin: 0;
+}
+
+.agent-round-status {
+  border: 1px solid #e4dccf;
+  border-radius: 999px;
+  background: #fff;
+  color: #8a7d6e;
+  font-size: 11px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.agent-round-status.busy {
+  border-color: #e6c9b6;
+  color: #b07152;
+}
+
+.agent-round-summary {
+  margin: 0 0 4px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #2a2520;
+}
+
+.agent-collapsible > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #8a7d6e;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.agent-collapsible > summary::-webkit-details-marker {
+  display: none;
+}
+
+.agent-collapsible > summary::after {
+  content: '展开';
+  margin-left: auto;
+  color: #b07152;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.agent-collapsible[open] > summary::after {
+  content: '收起';
+}
+
+.agent-collapsible[open] > summary {
+  margin-bottom: 8px;
+}
+
+.agent-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.agent-detail-section h3 {
+  margin: 0 0 4px;
+  font-size: 11px;
+  color: #8a7d6e;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.agent-plan-progress {
+  margin-left: auto;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .agent-card-head {
   display: flex;
   align-items: center;
@@ -472,13 +564,19 @@ body {
   cursor: pointer;
 }
 
-.agent-mode-grid {
+.agent-mode-grid,
+.agent-tone-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 
-.agent-mode-grid button {
+.agent-tone-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.agent-mode-grid button,
+.agent-tone-grid button {
   border: 1px solid #e4dccf;
   border-radius: 9px;
   background: #fffaf3;
@@ -489,15 +587,36 @@ body {
   cursor: pointer;
 }
 
-.agent-mode-grid button.active {
+.agent-mode-grid button.active,
+.agent-tone-grid button.active {
   background: #2a2520;
   border-color: #2a2520;
   color: #fffaf3;
 }
 
-.agent-mode-grid button:disabled {
+.agent-mode-grid button:disabled,
+.agent-tone-grid button:disabled {
   opacity: 0.6;
   cursor: wait;
+}
+
+.agent-setting-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 9px;
+  font-size: 12px;
+  color: #5c5246;
+  cursor: pointer;
+}
+
+.agent-setting-toggle input {
+  width: auto;
+  accent-color: #b07152;
+}
+
+.agent-setting-toggle + .agent-muted {
+  margin-top: 5px;
 }
 
 .agent-mode-start {
