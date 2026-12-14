@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  IDLE_PROACTIVE_MS,
+  IDLE_SLEEPY_MS,
+  pickProactiveHint,
+  shouldTriggerProactive,
+} from './proactive.mjs';
 
 type PlanItem = {
   id: string;
@@ -189,9 +195,9 @@ type TurnResult = {
   pending_plan_change?: { id: string; change: PlanChange } | null;
   goal?: GoalSnapshot | null;
   memory: {
-    unit?: { summary?: string };
-    conversation?: { summary?: string };
-    profile?: { summary?: string };
+    unit?: { summary?: string; weak_points?: string[] };
+    conversation?: { summary?: string; weak_points?: string[] };
+    profile?: { summary?: string; weak_points?: string[] };
   };
   llm?: {
     mode: string;
@@ -209,6 +215,8 @@ type ChatMessage = {
   text: string;
   meta?: string;
   citations?: Citation[];
+  proactive?: boolean;
+  dismissed?: boolean;
 };
 
 type StoredSession = {
@@ -236,7 +244,13 @@ type ConversationState = {
     pending_quiz_topics?: PendingQuizTopics | null;
   }[];
   messages: StateMessage[];
-  memory: { scope: string; scope_id: string; summary: string }[];
+  memory: {
+    scope: string;
+    scope_id: string;
+    summary: string;
+    weak_points?: string[];
+    weak_points_json?: string | null;
+  }[];
   plan: PlanItem[];
   plan_requests?: PlanRequest[];
 };
@@ -281,6 +295,7 @@ type Tone = 'familiar' | 'normal' | 'serious';
 type AliceSettings = {
   tone: Tone;
   strict_material: boolean;
+  proactive_enabled: boolean;
 };
 
 const TONE_OPTIONS: { id: Tone; label: string }[] = [
@@ -405,6 +420,39 @@ function memorySummary(rows: ConversationState['memory'], conversationId: string
   );
   const profileMemory = rows.find((row) => row.scope === 'profile');
   return conversationMemory?.summary || profileMemory?.summary || '还没有记忆';
+}
+
+function collectWeakPoints(
+  memory:
+    | {
+        unit?: { weak_points?: string[] };
+        conversation?: { weak_points?: string[] };
+        profile?: { weak_points?: string[] };
+      }
+    | null
+    | undefined,
+) {
+  const points: string[] = [];
+  for (const scope of ['unit', 'conversation', 'profile'] as const) {
+    for (const point of memory?.[scope]?.weak_points ?? []) {
+      const value = String(point ?? '').trim();
+      if (value) points.push(value);
+    }
+  }
+  return [...new Set(points)].slice(0, 8);
+}
+
+function weakPointsFromState(rows: ConversationState['memory']) {
+  const points: string[] = [];
+  for (const row of rows ?? []) {
+    if (Array.isArray(row.weak_points)) {
+      for (const point of row.weak_points) {
+        const value = String(point ?? '').trim();
+        if (value) points.push(value);
+      }
+    }
+  }
+  return [...new Set(points)].slice(0, 8);
 }
 
 function toChatMessage(message: StateMessage): ChatMessage {
@@ -543,6 +591,14 @@ export default function AgentSidebar() {
   const [switchingMode, setSwitchingMode] = useState(false);
   const [tone, setTone] = useState<Tone>('normal');
   const [strictMaterial, setStrictMaterial] = useState(false);
+  const [proactiveEnabled, setProactiveEnabled] = useState(true);
+  const [weakPoints, setWeakPoints] = useState<string[]>([]);
+  const [speaking, setSpeaking] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState === 'visible',
+  );
+  const [idleEpoch, setIdleEpoch] = useState(0);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsError, setSettingsError] = useState('');
   const [progressLabel, setProgressLabel] = useState('');
@@ -574,6 +630,34 @@ export default function AgentSidebar() {
     Map<string, { preface: string; full: string; shown: string; cursor: number }>
   >(new Map());
   const activeAssistantIdRef = useRef<string | null>(null);
+  const lastActivityRef = useRef(Date.now());
+  const lastProactiveAtRef = useRef(0);
+  const promptedThisIdleRef = useRef(false);
+  const sleepyRef = useRef(false);
+  const wasActiveRef = useRef(false);
+
+  const markUserActivity = useCallback(() => {
+    lastActivityRef.current = Date.now();
+    promptedThisIdleRef.current = false;
+    if (sleepyRef.current) {
+      sleepyRef.current = false;
+      window.dispatchEvent(new CustomEvent('alice:presence', { detail: { state: 'idle' } }));
+    }
+    setIdleEpoch((current) => current + 1);
+  }, []);
+
+  const dismissProactive = useCallback(
+    (id: string) => {
+      markUserActivity();
+      window.dispatchEvent(new CustomEvent('alice:speak-reset'));
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === id ? { ...message, dismissed: true } : message,
+        ),
+      );
+    },
+    [markUserActivity],
+  );
 
   useEffect(() => {
     if (booted.current) return;
@@ -604,6 +688,7 @@ export default function AgentSidebar() {
       setGoal(state.goal ?? null);
       setPlan(state.plan ?? []);
       setPlanRequests(state.plan_requests ?? []);
+      setWeakPoints(weakPointsFromState(state.memory ?? []));
       setMemory(memorySummary(state.memory ?? [], state.conversation.id));
       writeSession({ conversationId: state.conversation.id, unitId: unit.id });
       return true;
@@ -642,6 +727,7 @@ export default function AgentSidebar() {
       setGoal(unit.goal ?? null);
       setPlan(unit.plan ?? []);
       setPlanRequests([]);
+      setWeakPoints([]);
       setCitations([]);
       setMemory(unit.memory || '还没有记忆');
       writeSession({ conversationId: conv.id, unitId: unit.id });
@@ -695,11 +781,136 @@ export default function AgentSidebar() {
         if (!data?.settings) return;
         if (data.settings.tone) setTone(data.settings.tone);
         setStrictMaterial(Boolean(data.settings.strict_material));
+        setProactiveEnabled(data.settings.proactive_enabled !== false);
       })
       .catch(() => {
         // 设置读取失败时保持默认值
       });
   }, []);
+
+  useEffect(() => {
+    const onActivity = () => markUserActivity();
+    window.addEventListener('pointerdown', onActivity, true);
+    window.addEventListener('keydown', onActivity, true);
+    window.addEventListener('input', onActivity, true);
+    const onVisibility = () => {
+      const visible = document.visibilityState === 'visible';
+      setPageVisible(visible);
+      if (visible) markUserActivity();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pointerdown', onActivity, true);
+      window.removeEventListener('keydown', onActivity, true);
+      window.removeEventListener('input', onActivity, true);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [markUserActivity]);
+
+  useEffect(() => {
+    const onSpeak = () => setSpeaking(true);
+    const onSpeechEnd = () => setSpeaking(false);
+    const onMic = (event: Event) => {
+      const detail = (event as CustomEvent<{ listening?: boolean }>).detail;
+      setListening(Boolean(detail?.listening));
+    };
+    window.addEventListener('alice:speak', onSpeak);
+    window.addEventListener('alice:speak-sentence', onSpeak);
+    window.addEventListener('alice:speech-end', onSpeechEnd);
+    window.addEventListener('alice:speak-reset', onSpeechEnd);
+    window.addEventListener('alice:mic-state', onMic);
+    return () => {
+      window.removeEventListener('alice:speak', onSpeak);
+      window.removeEventListener('alice:speak-sentence', onSpeak);
+      window.removeEventListener('alice:speech-end', onSpeechEnd);
+      window.removeEventListener('alice:speak-reset', onSpeechEnd);
+      window.removeEventListener('alice:mic-state', onMic);
+    };
+  }, []);
+
+  useEffect(() => {
+    const active = busy || speaking || listening;
+    if (active) {
+      wasActiveRef.current = true;
+      return;
+    }
+    if (wasActiveRef.current) {
+      wasActiveRef.current = false;
+      lastActivityRef.current = Date.now();
+      setIdleEpoch((current) => current + 1);
+    }
+  }, [busy, speaking, listening]);
+
+  useEffect(() => {
+    if (busy || speaking || listening || !pageVisible) return;
+    const now = Date.now();
+    const elapsed = now - lastActivityRef.current;
+    const sleepTimer = window.setTimeout(() => {
+      if (sleepyRef.current) return;
+      sleepyRef.current = true;
+      window.dispatchEvent(new CustomEvent('alice:presence', { detail: { state: 'sleepy' } }));
+    }, Math.max(0, IDLE_SLEEPY_MS - elapsed));
+    let promptTimer: number | null = null;
+    const hint = pickProactiveHint({
+      plan,
+      planRequests,
+      weakPoints,
+      today: todayLocal(),
+    });
+    if (proactiveEnabled && hint && !promptedThisIdleRef.current) {
+      promptTimer = window.setTimeout(() => {
+        if (
+          !shouldTriggerProactive({
+            enabled: proactiveEnabled,
+            visible: document.visibilityState === 'visible',
+            busy,
+            listening,
+            speaking,
+            prompted: promptedThisIdleRef.current,
+            now: Date.now(),
+            lastActivityAt: lastActivityRef.current,
+            lastProactiveAt: lastProactiveAtRef.current,
+          })
+        ) {
+          return;
+        }
+        promptedThisIdleRef.current = true;
+        const timestamp = Date.now();
+        lastProactiveAtRef.current = timestamp;
+        const id = `proactive-${timestamp}`;
+        setMessages((current) => [
+          ...current,
+          {
+            id,
+            role: 'assistant',
+            text: hint.text,
+            meta: '爱丽丝 · 主动',
+            citations: [],
+            proactive: true,
+          },
+        ]);
+        window.dispatchEvent(
+          new CustomEvent('alice:speak', {
+            detail: { text: hint.speech, affect: 'happy', assistantId: id, kind: 'proactive' },
+          }),
+        );
+      }, Math.max(0, IDLE_PROACTIVE_MS - elapsed));
+    }
+    return () => {
+      window.clearTimeout(sleepTimer);
+      if (promptTimer !== null) window.clearTimeout(promptTimer);
+    };
+  }, [
+    idleEpoch,
+    busy,
+    speaking,
+    listening,
+    pageVisible,
+    proactiveEnabled,
+    plan,
+    planRequests,
+    weakPoints,
+  ]);
 
   useEffect(() => {
     const finalize = (assistantId: string) => {
@@ -878,6 +1089,9 @@ export default function AgentSidebar() {
       if (typeof data.settings?.strict_material === 'boolean') {
         setStrictMaterial(data.settings.strict_material);
       }
+      if (typeof data.settings?.proactive_enabled === 'boolean') {
+        setProactiveEnabled(data.settings.proactive_enabled);
+      }
     } catch (error) {
       setSettingsError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -887,6 +1101,7 @@ export default function AgentSidebar() {
 
   async function send(text: string, options: { fromVoice?: boolean } = {}) {
     if (busy || !unitId || !text.trim()) return;
+    markUserActivity();
     const idempotencyKey = createIdempotencyKey();
     setBusy(true);
     setProgressLabel('思考中');
@@ -1032,6 +1247,7 @@ export default function AgentSidebar() {
         ]);
       }
       setPlan(result.plan ?? []);
+      setWeakPoints(collectWeakPoints(result.memory));
       setMemory(
         result.memory?.unit?.summary ||
           result.memory?.conversation?.summary ||
@@ -1538,6 +1754,13 @@ export default function AgentSidebar() {
                     <div key={message.id} className={`agent-bubble ${message.role}`}>
                       {message.meta && <span className="agent-meta">{message.meta}</span>}
                       {message.text}
+                      {message.proactive && !message.dismissed && (
+                        <div className="agent-plan-actions">
+                          <button type="button" onClick={() => dismissProactive(message.id)}>
+                            知道了
+                          </button>
+                        </div>
+                      )}
                       {message.role === 'assistant' &&
                         message.citations &&
                         message.citations.length > 0 && (
@@ -1710,8 +1933,19 @@ export default function AgentSidebar() {
             />
             <span>严格材料模式</span>
           </label>
+          <label className="agent-setting-toggle">
+            <input
+              type="checkbox"
+              checked={proactiveEnabled}
+              disabled={settingsSaving}
+              onChange={(event) =>
+                void saveSettings({ proactive_enabled: event.target.checked })
+              }
+            />
+            <span>空闲主动提醒</span>
+          </label>
           <p className="agent-muted">
-            严格模式下只按你的材料回答；平时材料没覆盖会用通用知识兜底并标注。
+            严格模式下只按你的材料回答；平时材料没覆盖会用通用知识兜底并标注。空闲一段时间后，爱丽丝会根据今日计划或薄弱点提醒一次。
           </p>
           {settingsError && <p className="agent-error">{settingsError}</p>}
         </details>

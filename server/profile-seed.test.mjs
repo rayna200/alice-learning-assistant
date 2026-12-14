@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openDb } from './db.mjs';
+import { openDb, getPreferences } from './db.mjs';
 
 test('fresh database does not seed stale Q/K/V memory', () => {
   const db = openDb(':memory:');
   try {
+    assert.equal(getPreferences(db).proactive_enabled, true);
     const profile = db
       .prepare('SELECT weak_points_json, history_summary FROM learner_profile WHERE id = 1')
       .get();

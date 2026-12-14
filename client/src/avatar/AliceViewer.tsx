@@ -5,7 +5,7 @@ import { VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
 
 type ExpressionName = 'neutral' | 'question' | 'happy';
 
-type PresenceState = 'idle' | 'thinking' | 'happy' | 'wrong';
+type PresenceState = 'idle' | 'thinking' | 'happy' | 'wrong' | 'sleepy';
 
 type TurnPlanLike = {
   affect?: string;
@@ -18,6 +18,7 @@ const PRESENCE_WEIGHTS: Record<PresenceState, Record<string, number>> = {
   thinking: { surprised: 0.55, sad: 0.12, relaxed: 0.1 },
   happy: { happy: 0.65, relaxed: 0.2 },
   wrong: { surprised: 0.45, sad: 0.25, relaxed: 0.05 },
+  sleepy: { relaxed: 0.35, sad: 0.1 },
 };
 
 type SpeechItem = {
@@ -166,6 +167,14 @@ export default function AliceViewer() {
   const [recording, setRecording] = useState(false);
   const [asrBusy, setAsrBusy] = useState(false);
   const recorderRef = useRef<RecorderState | null>(null);
+
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent('alice:mic-state', {
+        detail: { listening: Boolean(recording || asrBusy) },
+      }),
+    );
+  }, [recording, asrBusy]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -898,6 +907,8 @@ export default function AliceViewer() {
   ) => {
     clearPresenceTimer();
     presenceRef.current = state;
+    if (state === 'sleepy') setStatus('爱丽丝在打盹…');
+    else setStatus((previous) => (previous === '爱丽丝在打盹…' ? '爱丽丝在这儿' : previous));
     applyExpressionWeights(options.weights ?? PRESENCE_WEIGHTS[state]);
     if (state === 'happy') {
       const motion = options.motion ?? { name: 'nod', intensity: 1, duration_ms: 900 };
@@ -974,7 +985,13 @@ export default function AliceViewer() {
   useEffect(() => {
     const onPresence = (event: Event) => {
       const state = (event as CustomEvent<{ state?: string }>).detail?.state;
-      if (state === 'idle' || state === 'thinking' || state === 'happy' || state === 'wrong') {
+      if (
+        state === 'idle' ||
+        state === 'thinking' ||
+        state === 'happy' ||
+        state === 'wrong' ||
+        state === 'sleepy'
+      ) {
         applyPresenceState(state);
       }
     };

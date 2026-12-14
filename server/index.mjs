@@ -160,6 +160,15 @@ app.patch('/api/settings', async (req, reply) => {
     }
     patch.strict_material = body.strict_material;
   }
+  if (body.proactive_enabled !== undefined) {
+    if (typeof body.proactive_enabled !== 'boolean') {
+      return reply.code(400).send({
+        code: 'INVALID_PROACTIVE_ENABLED',
+        message: 'proactive_enabled must be a boolean',
+      });
+    }
+    patch.proactive_enabled = body.proactive_enabled;
+  }
   return { settings: updatePreferences(db, patch) };
 });
 

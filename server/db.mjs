@@ -14,6 +14,7 @@ export const DEFAULT_PREFERENCES = {
   language: '中文',
   tone: 'normal',
   strict_material: false,
+  proactive_enabled: true,
 };
 
 export function normalizeMode(mode) {
@@ -1151,7 +1152,8 @@ export function getState(db, conversationId) {
     }));
   const memory = db
     .prepare('SELECT * FROM memory_summaries WHERE (scope = ? AND scope_id = ?) OR (scope = ? AND scope_id = ?)')
-    .all('conversation', conversationId, 'profile', '1');
+    .all('conversation', conversationId, 'profile', '1')
+    .map((row) => ({ ...row, weak_points: safeJson(row.weak_points_json, []) }));
   const goal = parseGoalSnapshot(conversation.goal_snapshot_json);
   return {
     conversation,
