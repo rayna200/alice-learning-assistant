@@ -272,7 +272,9 @@ npm run agent:smoke        # Agent smoke
 ## 文档
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — 分层架构、数据流、表结构、关键设计决策
-- [`docs/PORTFOLIO.md`](docs/PORTFOLIO.md) — 简历项目描述与面试讲解要点
+- [`docs/EVALUATION.md`](docs/EVALUATION.md) — 测试、RAG 探针、出题/评分验收与延迟优化记录
+- [`docs/PERSONA.md`](docs/PERSONA.md) — 爱丽丝人设、语气、儿童/情绪陪伴安全边界
+- [`docs/PORTFOLIO.md`](docs/PORTFOLIO.md) — 简历项目描述、教育/科研/治愈方向叙事与面试要点
 - [`docs/DEMO.md`](docs/DEMO.md) — 60–90 秒演示脚本与录屏清单
 - [`docs/README.md`](docs/README.md) — 设计/评审/交接文档索引
 - [`openspec/`](openspec/) — 功能变更提案与规格
