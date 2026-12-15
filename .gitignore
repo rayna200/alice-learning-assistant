@@ -1,6 +1,10 @@
 .env
+.env.*
+!.env.example
 node_modules/
 data/
 *.log
 graphify-out/
 dist/
+.DS_Store
+Thumbs.db
