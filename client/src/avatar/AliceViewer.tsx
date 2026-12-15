@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils, type VRM } from '@pixiv/three-vrm';
+import { createVad } from './vad.mjs';
 
 type ExpressionName = 'neutral' | 'question' | 'happy';
 
@@ -139,6 +140,19 @@ type RecorderState = {
   timer: number;
 };
 
+type ContinuousRecorderState = {
+  stream: MediaStream;
+  context: AudioContext;
+  source: MediaStreamAudioSourceNode;
+  processor: ScriptProcessorNode;
+  gain: GainNode;
+  sampleRate: number;
+  vad: ReturnType<typeof createVad>;
+  preRoll: Float32Array[];
+  utterance: Float32Array[] | null;
+  wasGated: boolean;
+};
+
 export default function AliceViewer() {
   const mountRef = useRef<HTMLDivElement>(null);
   const vrmRef = useRef<VRM | null>(null);
@@ -166,15 +180,19 @@ export default function AliceViewer() {
   const [micError, setMicError] = useState('');
   const [recording, setRecording] = useState(false);
   const [asrBusy, setAsrBusy] = useState(false);
+  const [continuousActive, setContinuousActive] = useState(false);
   const recorderRef = useRef<RecorderState | null>(null);
+  const continuousRef = useRef<ContinuousRecorderState | null>(null);
+  const asrBusyRef = useRef(false);
+  const agentBusyRef = useRef(false);
 
   useEffect(() => {
     window.dispatchEvent(
       new CustomEvent('alice:mic-state', {
-        detail: { listening: Boolean(recording || asrBusy) },
+        detail: { listening: Boolean(recording || asrBusy || continuousActive) },
       }),
     );
-  }, [recording, asrBusy]);
+  }, [recording, asrBusy, continuousActive]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -751,19 +769,87 @@ export default function AliceViewer() {
     return () => {
       const recorder = recorderRef.current;
       recorderRef.current = null;
-      if (!recorder) return;
-      window.clearTimeout(recorder.timer);
-      try {
-        recorder.processor.disconnect();
-        recorder.source.disconnect();
-        recorder.gain.disconnect();
-      } catch {
-        // already disconnected
+      if (recorder) {
+        window.clearTimeout(recorder.timer);
+        try {
+          recorder.processor.disconnect();
+          recorder.source.disconnect();
+          recorder.gain.disconnect();
+        } catch {
+          // already disconnected
+        }
+        for (const track of recorder.stream.getTracks()) track.stop();
+        void recorder.context.close().catch(() => {});
       }
-      for (const track of recorder.stream.getTracks()) track.stop();
-      void recorder.context.close().catch(() => {});
+      const continuous = continuousRef.current;
+      continuousRef.current = null;
+      if (continuous) {
+        try {
+          continuous.processor.onaudioprocess = null;
+          continuous.processor.disconnect();
+          continuous.source.disconnect();
+          continuous.gain.disconnect();
+        } catch {
+          // already disconnected
+        }
+        for (const track of continuous.stream.getTracks()) track.stop();
+        void continuous.context.close().catch(() => {});
+      }
     };
   }, []);
+
+  const transcribeSamples = async (
+    samples: Float32Array,
+    inputRate: number,
+    options: { continuous?: boolean } = {},
+  ) => {
+    if (samples.length === 0) return;
+    setAsrBusy(true);
+    asrBusyRef.current = true;
+    setMicError('');
+    setStatus('爱丽丝正在识别…');
+    setMicNote('正在识别…');
+    try {
+      const wav = encodeWav(downsampleBuffer(samples, inputRate, 16000), 16000);
+      const form = new FormData();
+      form.append('audio', wav, 'speech.wav');
+      const response = await fetch('/api/asr', { method: 'POST', body: form });
+      const data = (await response.json().catch(() => ({}))) as {
+        text?: string;
+        message?: string;
+      };
+      if (!response.ok) throw new Error(data.message || `语音识别失败 (${response.status})`);
+      const text = String(data.text ?? '').trim();
+      if (!text) throw new Error('没有识别到文字');
+      if (/^[嗯啊哦呃唉诶。，！？、\s]+$/u.test(text)) {
+        setMicNote(options.continuous ? '没听清，继续听…' : '没听清，再说一次。');
+        if (!options.continuous && !continuousRef.current) setStatus('爱丽丝在这儿');
+        return;
+      }
+      setMicNote(`你说：${text}`);
+      if (!options.continuous && !continuousRef.current) setStatus('爱丽丝在这儿');
+      window.dispatchEvent(new CustomEvent('alice:voice-text', { detail: { text } }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setMicError(message);
+      setMicNote(
+        options.continuous && continuousRef.current
+          ? `识别失败，继续听…（${message}）`
+          : `识别失败：${message}`,
+      );
+      if (!options.continuous && !continuousRef.current) setStatus('爱丽丝在这儿');
+    } finally {
+      asrBusyRef.current = false;
+      setAsrBusy(false);
+      if (continuousRef.current) {
+        if (agentBusyRef.current) {
+          setStatus('爱丽丝正在准备回答…');
+        } else if (!speakingRef.current) {
+          setStatus('爱丽丝正在连续听…');
+        }
+      }
+    }
+  };
 
   const stopListening = async () => {
     const recorder = recorderRef.current;
@@ -782,9 +868,9 @@ export default function AliceViewer() {
     const samples = mergeAudioChunks(recorder.chunks);
     const inputRate = recorder.sampleRate;
     await recorder.context.close().catch(() => {});
-    setStatus('爱丽丝在这儿');
+    if (!continuousRef.current) setStatus('爱丽丝在这儿');
 
-    if (samples.length < inputRate * 0.3) {
+    if (samples.length < inputRate * 0.2) {
       setMicNote('太短了，再说一次。');
       return;
     }
@@ -794,43 +880,11 @@ export default function AliceViewer() {
       setMicNote('没听到声音，再说一次。');
       return;
     }
-
-    setAsrBusy(true);
-    setMicError('');
-    setStatus('爱丽丝正在识别…');
-    setMicNote('正在识别…');
-    try {
-      const wav = encodeWav(downsampleBuffer(samples, inputRate, 16000), 16000);
-      const form = new FormData();
-      form.append('audio', wav, 'speech.wav');
-      const response = await fetch('/api/asr', { method: 'POST', body: form });
-      const data = (await response.json().catch(() => ({}))) as {
-        text?: string;
-        message?: string;
-      };
-      if (!response.ok) throw new Error(data.message || `语音识别失败 (${response.status})`);
-      const text = String(data.text ?? '').trim();
-      if (!text) throw new Error('没有识别到文字');
-      if (/^[嗯啊哦呃唉诶。，！？、\s]+$/u.test(text)) {
-        setMicNote('没听清，再说一次。');
-        setStatus('爱丽丝在这儿');
-        return;
-      }
-      setMicNote(`你说：${text}`);
-      setStatus('爱丽丝在这儿');
-      window.dispatchEvent(new CustomEvent('alice:voice-text', { detail: { text } }));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setMicError(message);
-      setMicNote(`识别失败：${message}`);
-      setStatus('爱丽丝在这儿');
-    } finally {
-      setAsrBusy(false);
-    }
+    await transcribeSamples(samples, inputRate, { continuous: false });
   };
 
   const startListening = async () => {
-    if (recording || asrBusy) return;
+    if (recording || asrBusy || continuousRef.current) return;
     setMicError('');
     setMicNote('正在听…再点一次结束');
     window.dispatchEvent(new CustomEvent('alice:speak-reset'));
@@ -872,6 +926,159 @@ export default function AliceViewer() {
       setRecording(true);
     } catch (error) {
       setRecording(false);
+      setStatus('爱丽丝在这儿');
+      const message = error instanceof Error ? error.message : String(error);
+      setMicError(`无法打开麦克风：${message}`);
+      setMicNote('麦克风不可用，请检查浏览器权限。');
+    }
+  };
+
+  const stopContinuousListening = () => {
+    const session = continuousRef.current;
+    continuousRef.current = null;
+    if (session) {
+      try {
+        session.processor.onaudioprocess = null;
+        session.processor.disconnect();
+        session.source.disconnect();
+        session.gain.disconnect();
+      } catch {
+        // already disconnected
+      }
+      for (const track of session.stream.getTracks()) track.stop();
+      void session.context.close().catch(() => {});
+    }
+    setContinuousActive(false);
+    setMicError('');
+    setMicNote('');
+    if (!speakingRef.current) setStatus('爱丽丝在这儿');
+  };
+
+  const handleContinuousFrame = (session: ContinuousRecorderState, input: Float32Array) => {
+    if (continuousRef.current !== session) return;
+    const gated =
+      speakingRef.current ||
+      speechPlayingRef.current ||
+      speechQueueRef.current.length > 0 ||
+      agentBusyRef.current ||
+      asrBusyRef.current;
+    if (gated) {
+      if (!session.wasGated) {
+        session.wasGated = true;
+        session.vad.reset();
+        session.utterance = null;
+        session.preRoll = [];
+        if (!speakingRef.current) setMicNote('爱丽丝正在处理，稍后继续听…');
+      }
+      return;
+    }
+    if (session.wasGated) {
+      session.wasGated = false;
+      session.vad.reset();
+      session.preRoll = [];
+      session.utterance = null;
+      setStatus('爱丽丝正在连续听…');
+      setMicNote('继续听…');
+    }
+
+    const frame = new Float32Array(input);
+    const frameMs = (frame.length / session.sampleRate) * 1000;
+    let sum = 0;
+    for (let index = 0; index < frame.length; index += 1) sum += frame[index] * frame[index];
+    const rms = Math.sqrt(sum / Math.max(1, frame.length));
+
+    session.preRoll.push(frame);
+    const maxPreRollFrames = Math.max(
+      1,
+      Math.ceil((session.sampleRate * 0.3) / Math.max(1, frame.length)),
+    );
+    while (session.preRoll.length > maxPreRollFrames) session.preRoll.shift();
+
+    const wasCapturing = session.vad.isCapturing();
+    const result = session.vad.push(rms, frameMs);
+    if (result.event === 'start') {
+      session.utterance = session.preRoll.map((chunk) => new Float32Array(chunk));
+      setStatus('爱丽丝正在听你说…');
+      setMicNote('听到你在说…');
+      return;
+    }
+    if (result.event === 'end' || result.event === 'discard') {
+      if (wasCapturing && session.utterance) session.utterance.push(frame);
+      const chunks = session.utterance ?? [];
+      session.utterance = null;
+      session.preRoll = [];
+      if (result.event === 'discard') {
+        setMicNote('太短了，继续听…');
+        if (!speakingRef.current && !agentBusyRef.current) setStatus('爱丽丝正在连续听…');
+        return;
+      }
+      const samples = mergeAudioChunks(chunks);
+      if (samples.length / session.sampleRate < 0.2) {
+        setMicNote('太短了，继续听…');
+        if (!speakingRef.current && !agentBusyRef.current) setStatus('爱丽丝正在连续听…');
+        return;
+      }
+      let peak = 0;
+      for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+      if (peak < 0.008) {
+        setMicNote('没听到声音，继续听…');
+        if (!speakingRef.current && !agentBusyRef.current) setStatus('爱丽丝正在连续听…');
+        return;
+      }
+      void transcribeSamples(samples, session.sampleRate, { continuous: true });
+      return;
+    }
+    if (wasCapturing && session.utterance) {
+      session.utterance.push(frame);
+    }
+  };
+
+  const startContinuousListening = async () => {
+    if (continuousActive || recording || asrBusy || continuousRef.current) return;
+    setMicError('');
+    setMicNote('正在准备连续听…');
+    window.dispatchEvent(new CustomEvent('alice:speak-reset'));
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: true,
+        },
+      });
+      const context = new AudioContext();
+      await context.resume();
+      const source = context.createMediaStreamSource(stream);
+      const processor = context.createScriptProcessor(2048, 1, 1);
+      const gain = context.createGain();
+      gain.gain.value = 0;
+      const session: ContinuousRecorderState = {
+        stream,
+        context,
+        source,
+        processor,
+        gain,
+        sampleRate: context.sampleRate,
+        vad: createVad(),
+        preRoll: [],
+        utterance: null,
+        wasGated: false,
+      };
+      processor.onaudioprocess = (event) => {
+        handleContinuousFrame(session, event.inputBuffer.getChannelData(0));
+      };
+      source.connect(processor);
+      processor.connect(gain);
+      gain.connect(context.destination);
+      continuousRef.current = session;
+      setContinuousActive(true);
+      setStatus('爱丽丝正在连续听…');
+      setMicNote('连续听已开启，直接说话；再点一次结束');
+    } catch (error) {
+      if (stream) for (const track of stream.getTracks()) track.stop();
+      continuousRef.current = null;
+      setContinuousActive(false);
       setStatus('爱丽丝在这儿');
       const message = error instanceof Error ? error.message : String(error);
       setMicError(`无法打开麦克风：${message}`);
@@ -985,6 +1192,8 @@ export default function AliceViewer() {
   useEffect(() => {
     const onPresence = (event: Event) => {
       const state = (event as CustomEvent<{ state?: string }>).detail?.state;
+      if (state === 'thinking') agentBusyRef.current = true;
+      else if (state === 'idle' || state === 'sleepy') agentBusyRef.current = false;
       if (
         state === 'idle' ||
         state === 'thinking' ||
@@ -996,6 +1205,7 @@ export default function AliceViewer() {
       }
     };
     const onTurnPlan = (event: Event) => {
+      agentBusyRef.current = false;
       const plan = (event as CustomEvent<{ plan?: TurnPlanLike }>).detail?.plan;
       applyTurnPlan(plan);
     };
@@ -1028,15 +1238,26 @@ export default function AliceViewer() {
         ))}
         <button
           className={`mic ${recording ? 'recording' : ''}`}
-          disabled={asrBusy}
+          disabled={asrBusy || continuousActive}
           aria-pressed={recording}
           onClick={() => {
-            if (asrBusy) return;
+            if (asrBusy || continuousActive) return;
             if (recording) void stopListening();
             else void startListening();
           }}
         >
-          {asrBusy ? '识别中…' : recording ? '正在听…' : '点击说话'}
+          {asrBusy && !continuousActive ? '识别中…' : recording ? '正在听…' : '点击说话'}
+        </button>
+        <button
+          className={`mic continuous ${continuousActive ? 'recording' : ''}`}
+          disabled={recording || (!continuousActive && asrBusy)}
+          aria-pressed={continuousActive}
+          onClick={() => {
+            if (continuousActive) stopContinuousListening();
+            else void startContinuousListening();
+          }}
+        >
+          {continuousActive ? '结束连续听' : '连续听'}
         </button>
       </div>
 
