@@ -1,4 +1,4 @@
-# 爱丽丝 · AI 学习搭子（Alice Digital Human）
+# Alice Learning Assistant · 爱丽丝 AI 学习搭子
 
 一个本地运行的全栈 AI 学习搭子：**真实知识库 RAG + 学习目标与计划 + 深度测验/快速陪练 + 3D VRM 数字人 + 连续语音 + 待机主动性**。
 
@@ -154,8 +154,8 @@ flowchart TB
 ### 安装与运行
 
 ```bash
-git clone https://github.com/rayna200/football-agent.git
-cd football-agent
+git clone https://github.com/rayna200/alice-learning-assistant.git
+cd alice-learning-assistant
 npm install
 cp .env.example .env
 # 编辑 .env，按需填写模型 Key；不填 Key 时可将 LLM_MODE=mock 跑本地模板模式
